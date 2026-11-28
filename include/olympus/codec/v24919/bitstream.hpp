@@ -17,6 +17,25 @@ public:
     [[nodiscard]] bool read_bits(std::uint32_t bit_count, std::uint64_t& out_value) noexcept;
     [[nodiscard]] bool read_bytes_aligned(std::span<std::uint8_t> out_bytes) noexcept;
 
+    [[nodiscard]] std::span<const std::uint8_t> peek_aligned_bytes() const noexcept {
+        const std::size_t aligned_bit = (bit_offset_ + 7u) & ~std::size_t{7u};
+        const std::size_t byte_idx = aligned_bit >> 3u;
+        if (byte_idx >= buffer_.size()) {
+            return {};
+        }
+        return buffer_.subspan(byte_idx);
+    }
+
+    [[nodiscard]] bool advance_aligned_bytes(std::size_t byte_count) noexcept {
+        align_to_byte();
+        const std::size_t byte_idx = bit_offset_ >> 3u;
+        if (byte_idx + byte_count > buffer_.size()) {
+            return false;
+        }
+        bit_offset_ += byte_count * 8u;
+        return true;
+    }
+
     void align_to_byte() noexcept {
         if ((bit_offset_ & 7u) != 0u) {
             bit_offset_ = (bit_offset_ + 7u) & ~std::size_t{7u};

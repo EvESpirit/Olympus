@@ -1,35 +1,367 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <map>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <unordered_map>
 #include <vector>
+
+#include "olympus/codec/v24919/bitstream.hpp"
+#include "olympus/codec/v24919/gcm_udp_header.hpp"
+#include "olympus/codec/v24919/hmac_sha1_96.hpp"
+#include "olympus/codec/v24919/jam_compact_codec.hpp"
+#include "olympus/codec/v24919/jam_schema_db.hpp"
+#include "olympus/codec/v24919/jam_transport_framing.hpp"
 
 namespace olympus::chiron {
 
+// ------------------------------------------------------------------------------
+// 1. Simulation Plane JAM Opcodes (Verified in GameClientApp.exe +0xC711B0 & +0xC65F00)
+// ------------------------------------------------------------------------------
+namespace SimOpcodes {
+    // Pool 0: ClientInInstance (0xE3C778BC, Opcodes 0x4F4C..0x4F53)
+    constexpr std::uint32_t kClientInInstance_LoadMap_0x4F4C    = 0x4F4Cu; // +0xC65F00: +0x68 = 64-bit Map Resource ID
+    constexpr std::uint32_t kClientInInstance_SetFlags_0x4F4D   = 0x4F4Du; // +0xC71219: +0x80 = GameEntityAdmin+0x220
+    constexpr std::uint32_t kClientInInstance_SetState_0x4F4E   = 0x4F4Eu;
+    constexpr std::uint32_t kClientInInstance_Config_0x4F4F     = 0x4F4Fu;
+    constexpr std::uint32_t kClientInInstance_TickScale_0x4F50  = 0x4F50u; // +0xC71273: +0x68 = float interp scale
+    constexpr std::uint32_t kClientInInstance_Disconnect_0x4F53 = 0x4F53u;
+
+    // Pool 1: ClientOutInstance (0x3FC1AC7B, Opcodes 0x5460..0x546F)
+    constexpr std::uint32_t kClientOutInstance_MapReady_0x5460  = 0x5460u;
+
+    // Pool 2: ClientInPvP (0xDE10903E, Opcodes 0x61A8..0x61BB)
+    constexpr std::uint32_t kClientInPvP_GameSetup_0x61A8       = 0x61A8u;
+    constexpr std::uint32_t kClientInPvP_RoundState_0x61B1      = 0x61B1u;
+
+    // Pool 3: ClientOutPvP (0x2D57BA24, Opcodes 0x571C..0x5724)
+    constexpr std::uint32_t kClientOutPvP_SelectHero_0x571C     = 0x571Cu;
+
+    // Default Practice Range (Estadio_das_Ras / Tutorial) Map Resource ID
+    constexpr std::uint64_t kDefaultPracticeRangeMapId          = 0x08000000000006E8ULL;
+} // namespace SimOpcodes
+
+// ------------------------------------------------------------------------------
+// 2. Protocol-Agnostic Sparse-Set ECS Core (ChironEcsWorld)
+// ------------------------------------------------------------------------------
+using EntityId = std::uint32_t;
+
+template <typename ComponentT>
+class SparseComponentPool {
+public:
+    ComponentT& upsert(EntityId id, const ComponentT& value = {}) {
+        auto it = sparse_.find(id);
+        if (it != sparse_.end()) {
+            dense_[it->second] = value;
+            return dense_[it->second];
+        }
+        const std::size_t idx = dense_.size();
+        sparse_.emplace(id, idx);
+        entities_.push_back(id);
+        dense_.push_back(value);
+        return dense_.back();
+    }
+
+    [[nodiscard]] ComponentT* find(EntityId id) noexcept {
+        auto it = sparse_.find(id);
+        return (it != sparse_.end()) ? &dense_[it->second] : nullptr;
+    }
+
+    [[nodiscard]] const ComponentT* find(EntityId id) const noexcept {
+        auto it = sparse_.find(id);
+        return (it != sparse_.end()) ? &dense_[it->second] : nullptr;
+    }
+
+    bool remove(EntityId id) noexcept {
+        auto it = sparse_.find(id);
+        if (it == sparse_.end()) return false;
+        const std::size_t idx = it->second;
+        const std::size_t last_idx = dense_.size() - 1u;
+        if (idx != last_idx) {
+            dense_[idx] = std::move(dense_[last_idx]);
+            const EntityId moved_ent = entities_[last_idx];
+            entities_[idx] = moved_ent;
+            sparse_[moved_ent] = idx;
+        }
+        dense_.pop_back();
+        entities_.pop_back();
+        sparse_.erase(it);
+        return true;
+    }
+
+    [[nodiscard]] std::span<const EntityId> entities() const noexcept { return entities_; }
+    [[nodiscard]] std::span<ComponentT> dense() noexcept { return dense_; }
+    [[nodiscard]] std::span<const ComponentT> dense() const noexcept { return dense_; }
+    [[nodiscard]] std::size_t size() const noexcept { return dense_.size(); }
+
+private:
+    std::unordered_map<EntityId, std::size_t> sparse_;
+    std::vector<EntityId>                     entities_;
+    std::vector<ComponentT>                   dense_;
+};
+
+// Component_12_NetworkMovement equivalent
+struct NetTransformC12 {
+    float         pos_x{0.0f};
+    float         pos_y{0.0f};
+    float         pos_z{0.0f};
+    float         rot_x{0.0f};
+    float         rot_y{0.0f};
+    float         rot_z{0.0f};
+    float         rot_w{1.0f};
+    float         vel_x{0.0f};
+    float         vel_y{0.0f};
+    float         vel_z{0.0f};
+    std::uint32_t move_flags{0};
+};
+
+// Component_15_Input equivalent
+struct NetInputC15 {
+    std::uint32_t client_cmd_frame{0};
+    float         aim_yaw{0.0f};
+    float         aim_pitch{0.0f};
+    std::uint32_t button_mask{0};
+    float         forward_move{0.0f};
+    float         strafe_move{0.0f};
+};
+
+// Component_28_CombatHealth equivalent
+struct NetHealthC28 {
+    float hp_current{200.0f};
+    float hp_max{200.0f};
+    float armor_current{0.0f};
+    float armor_max{0.0f};
+    float shield_current{0.0f};
+    float shield_max{0.0f};
+    bool  is_alive{true};
+};
+
+// Component_10_FilterBits & Identity equivalent
+struct NetFilterC10 {
+    std::uint64_t hero_stu_id{0};
+    std::uint32_t filter_bits{0x00800001u}; // 0x800000 + team + 0x1 lock-on candidate bit
+    std::uint8_t  team_index{0};
+    bool          is_bot{false};
+};
+
+class ChironEcsWorld {
+public:
+    EntityId spawn_combat_actor(
+        std::uint64_t hero_stu_id,
+        std::uint8_t team_index,
+        bool is_bot,
+        float pos_x = 0.0f,
+        float pos_y = 0.0f,
+        float pos_z = 0.0f,
+        float max_hp = 200.0f);
+
+    bool destroy_entity(EntityId id) noexcept;
+    bool apply_damage(EntityId target_id, float raw_damage) noexcept;
+    void step_physics(float dt_seconds) noexcept;
+
+    [[nodiscard]] const std::vector<EntityId>& active_entities() const noexcept { return active_entities_; }
+    [[nodiscard]] SparseComponentPool<NetTransformC12>& transforms() noexcept { return transforms_; }
+    [[nodiscard]] const SparseComponentPool<NetTransformC12>& transforms() const noexcept { return transforms_; }
+    [[nodiscard]] SparseComponentPool<NetInputC15>& inputs() noexcept { return inputs_; }
+    [[nodiscard]] const SparseComponentPool<NetInputC15>& inputs() const noexcept { return inputs_; }
+    [[nodiscard]] SparseComponentPool<NetHealthC28>& healths() noexcept { return healths_; }
+    [[nodiscard]] const SparseComponentPool<NetHealthC28>& healths() const noexcept { return healths_; }
+    [[nodiscard]] SparseComponentPool<NetFilterC10>& filters() noexcept { return filters_; }
+    [[nodiscard]] const SparseComponentPool<NetFilterC10>& filters() const noexcept { return filters_; }
+
+private:
+    EntityId                              next_entity_low_id_{1};
+    std::vector<EntityId>                 active_entities_;
+    SparseComponentPool<NetTransformC12>  transforms_;
+    SparseComponentPool<NetInputC15>      inputs_;
+    SparseComponentPool<NetHealthC28>     healths_;
+    SparseComponentPool<NetFilterC10>     filters_;
+};
+
+// ------------------------------------------------------------------------------
+// 3. Decoded Simulation Datagram View (Mirrors +0xC701D0 Phases 0..3)
+// ------------------------------------------------------------------------------
+struct DecodedSimulationDatagram {
+    codec::v24919::NativeGCMUdpHeader                header{};
+    std::uint32_t                                    server_command_frame{0};
+    std::vector<codec::v24919::JAMUdpQueuedMessage>  subchannel0_messages{};
+    std::uint32_t                                    acked_client_cmd_frame{0};
+    std::uint8_t                                     cmd_window_delta{0};
+    bool                                             sys39_empty_flag{true};
+    std::vector<EntityId>                            replicated_entities{};
+};
+
+struct DecodedClientInputMessage {
+    std::uint32_t           opcode{0};
+    codec::v24919::JAMObject fields{};
+};
+
+// ------------------------------------------------------------------------------
+// 4. Per-Client GCM UDP Session State Machine (+0xE54470, +0xE548F0, +0xC701D0)
+// ------------------------------------------------------------------------------
+class ChironGcmSession {
+public:
+    ChironGcmSession(
+        std::uint32_t session_token_28bit,
+        std::span<const std::uint8_t, codec::v24919::HMAC_SHA1_KEY_SIZE> hmac_key,
+        std::uint32_t local_peer_id = 1u,
+        std::uint64_t bootstrap_map_id = SimOpcodes::kDefaultPracticeRangeMapId) noexcept;
+
+    // Processes an incoming UDP packet (SYN, ACK, FIN, or SequencedSimulation).
+    // If an immediate handshake reply (such as SYN|ACK) is generated, populates `out_immediate_reply`.
+    [[nodiscard]] bool on_datagram_received(
+        std::span<const std::uint8_t> raw_datagram,
+        std::vector<std::uint8_t>& out_immediate_reply);
+
+    // Queues ClientInInstance_0x4F4C (Map Load), 0x4F4D, and 0x4F50 onto Sub-Channel 0.
+    bool queue_map_bootstrap(std::uint64_t map_resource_id);
+
+    // Queues any Simulation Plane JAM message (Pool 0, 2, 4, 6) onto Sub-Channel 0.
+    bool queue_sim_jam_message(
+        std::uint32_t opcode,
+        const codec::v24919::JAMObject& fields,
+        bool reliable = true);
+
+    // Builds and HMAC-SHA1-96 signs a Server-to-Client SequencedSimulation (0x01) datagram
+    // matching +0xC701D0 Phases 0..3.
+    [[nodiscard]] std::vector<std::uint8_t> build_simulation_datagram(
+        std::uint32_t server_command_frame,
+        std::span<const EntityId> replicated_entities = {});
+
+    // Simulates an Explicit Packet Loss notification (+0xE54A20 -> +0x104F8F0) for testing/recovery.
+    void notify_packet_dropped(std::uint32_t dropped_seq_num);
+
+    // Static helper that decodes a Server-to-Client SequencedSimulation datagram bit-for-bit
+    // matching +0xC701D0 (Phases 0, 1, 2, 3) and Sub-Channel 0 tracker.
+    [[nodiscard]] static bool decode_server_simulation_datagram(
+        std::span<const std::uint8_t> raw_datagram,
+        std::span<const std::uint8_t, codec::v24919::HMAC_SHA1_KEY_SIZE> hmac_key,
+        codec::v24919::JAMSubChannel0Tracker& client_subchannel0_rx,
+        DecodedSimulationDatagram& out_decoded);
+
+    // Static helper that builds a Client-to-Server UDP packet (SYN, ACK, or SequencedSimulation +0xC72DC0)
+    [[nodiscard]] static std::vector<std::uint8_t> build_client_datagram(
+        std::uint32_t session_token_28bit,
+        std::span<const std::uint8_t, codec::v24919::HMAC_SHA1_KEY_SIZE> hmac_key,
+        codec::v24919::GCMPacketType pkt_type,
+        std::uint32_t seq_num,
+        std::uint32_t ack_num,
+        std::uint64_t window_state,
+        std::uint8_t control_flags,
+        codec::v24919::JAMSubChannel0Tracker* opt_client_subchannel0_tx = nullptr,
+        std::optional<std::uint32_t> opt_client_cmd_frame = std::nullopt);
+
+    [[nodiscard]] codec::v24919::GCMSessionState state() const noexcept { return state_; }
+    [[nodiscard]] std::uint32_t session_token() const noexcept { return session_token_28bit_; }
+    [[nodiscard]] std::uint32_t next_out_seq() const noexcept { return next_out_seq_; }
+    [[nodiscard]] std::uint32_t ack_num() const noexcept { return ack_num_; }
+    [[nodiscard]] std::uint64_t window_state() const noexcept { return window_state_; }
+    [[nodiscard]] std::uint32_t acked_client_cmd_frame() const noexcept { return acked_client_cmd_frame_; }
+    [[nodiscard]] bool client_map_ready() const noexcept { return client_map_ready_; }
+    [[nodiscard]] std::uint64_t selected_hero_id() const noexcept { return selected_hero_id_; }
+    [[nodiscard]] const std::vector<DecodedClientInputMessage>& received_client_jam_messages() const noexcept {
+        return received_client_jam_messages_;
+    }
+    [[nodiscard]] const codec::v24919::JAMSubChannel0Tracker& subchannel0() const noexcept {
+        return jam_subchannel0_;
+    }
+
+private:
+    void update_receive_window(std::uint32_t incoming_seq) noexcept;
+    void process_remote_ack_window(std::uint32_t remote_ack_num, std::uint64_t remote_window_state);
+    bool unpack_client_simulation_payload(std::span<const std::uint8_t> payload_bytes);
+
+    std::uint32_t session_token_28bit_{0};
+    std::array<std::uint8_t, codec::v24919::HMAC_SHA1_KEY_SIZE> hmac_key_{};
+    std::uint32_t local_peer_id_{1};
+    std::uint64_t bootstrap_map_id_{SimOpcodes::kDefaultPracticeRangeMapId};
+
+    codec::v24919::GCMSessionState state_{codec::v24919::GCMSessionState::Listen};
+    bool          has_received_any_seq_{false};
+    std::uint32_t next_out_seq_{0};   // [session + 0x54]
+    std::uint32_t ack_num_{0};        // [session + 0x58]: latest_received_seq + 1
+    std::uint64_t window_state_{0};   // [session + 0xE0..0xE7]: bit k ACKs (ack_num - 1 - k)
+    std::uint32_t acked_client_cmd_frame_{0};
+    std::uint8_t  cmd_window_delta_{0};
+
+    bool          map_bootstrap_queued_{false};
+    bool          client_map_ready_{false};
+    std::uint64_t selected_hero_id_{0};
+
+    codec::v24919::JAMSubChannel0Tracker jam_subchannel0_;
+    std::deque<codec::v24919::GCMInFlightPacketRecord> in_flight_records_;
+    std::vector<DecodedClientInputMessage> received_client_jam_messages_;
+};
+
+// ------------------------------------------------------------------------------
+// 5. ChironServer: UDP Transport & 62.5 Hz Fixed-Timestep Simulation Server
+// ------------------------------------------------------------------------------
 struct ChironConfig {
+    std::string   bind_address{"127.0.0.1"};
     std::uint16_t udp_port{26503};
-    double        tick_rate_hz{62.5}; // Native 62.5 Hz (16.0 ms fixed dt), scalable to 125/250 Hz (Q4)
+    double        tick_rate_hz{62.5}; // Native 62.5 Hz (16.0 ms fixed dt), scalable to 125/250 Hz
+    std::uint64_t default_map_id{SimOpcodes::kDefaultPracticeRangeMapId};
 
     [[nodiscard]] constexpr float fixed_dt_seconds() const noexcept {
         return static_cast<float>(1.0 / tick_rate_hz);
     }
 };
 
-// Plane 2: Simulation Plane & Protocol-Agnostic Sparse-Set ECS Core
 class ChironServer {
 public:
-    explicit ChironServer(ChironConfig config = {}) noexcept
-        : config_(config) {}
+    explicit ChironServer(ChironConfig config = {});
+    ~ChironServer();
 
-    void step_tick() noexcept {
-        ++current_command_frame_;
-    }
+    ChironServer(const ChironServer&) = delete;
+    ChironServer& operator=(const ChironServer&) = delete;
 
+    // Registers an expected client UDP session provisioned by Athena's 0x5078 handoff.
+    ChironGcmSession& register_expected_session(
+        std::uint32_t session_token_28bit,
+        std::span<const std::uint8_t, codec::v24919::HMAC_SHA1_KEY_SIZE> hmac_key,
+        std::uint32_t local_peer_id = 1u);
+
+    [[nodiscard]] ChironGcmSession* find_session(std::uint32_t session_token_28bit) noexcept;
+
+    // Starts the non-blocking UDP socket on `config_.bind_address:port` (0 = ephemeral port).
+    [[nodiscard]] bool start_listening(std::uint16_t port_override = 0);
+    void stop();
+
+    // Polls incoming UDP datagrams, dispatches to matching ChironGcmSession, and sends immediate replies.
+    std::size_t poll_once();
+
+    // Advances the fixed-timestep simulation by 1 tick, steps ECS physics, and broadcasts
+    // a SequencedSimulation (0x01) datagram to all Established UDP peers.
+    std::size_t step_tick();
+
+    [[nodiscard]] bool is_listening() const noexcept;
+    [[nodiscard]] std::uint16_t bound_port() const noexcept { return bound_port_; }
     [[nodiscard]] const ChironConfig& config() const noexcept { return config_; }
     [[nodiscard]] std::uint32_t current_command_frame() const noexcept { return current_command_frame_; }
+    [[nodiscard]] ChironEcsWorld& world() noexcept { return world_; }
+    [[nodiscard]] const ChironEcsWorld& world() const noexcept { return world_; }
 
 private:
+    struct PeerEndpoint {
+        std::array<std::uint8_t, 28> sockaddr_storage{};
+        int                          sockaddr_len{0};
+        bool                         has_endpoint{false};
+    };
+
     ChironConfig  config_;
     std::uint32_t current_command_frame_{0};
+    std::uint16_t bound_port_{0};
+    std::uintptr_t udp_socket_{~std::uintptr_t{0}};
+
+    ChironEcsWorld world_;
+    std::unordered_map<std::uint32_t, std::unique_ptr<ChironGcmSession>> sessions_;
+    std::unordered_map<std::uint32_t, PeerEndpoint> peer_endpoints_;
 };
 
 } // namespace olympus::chiron

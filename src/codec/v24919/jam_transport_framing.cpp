@@ -255,12 +255,7 @@ bool JAMSubChannel0Tracker::read_inbound_datagram(
     }
 
     bitstream.align_to_byte();
-    const std::size_t rem_bytes = bitstream.remaining_bits() >> 3u;
-    std::vector<std::uint8_t> raw_block(rem_bytes, 0u);
-    if (!bitstream.read_bytes_aligned(raw_block)) {
-        return false;
-    }
-
+    const std::span<const std::uint8_t> raw_block = bitstream.peek_aligned_bytes();
     JAMCompactReader reader(raw_block);
 
     // Part A: Reliable messages (+0x10505C5..+0x10506FD)
@@ -340,7 +335,7 @@ bool JAMSubChannel0Tracker::read_inbound_datagram(
         out_ready_messages.push_back(std::move(msg));
     }
 
-    return true;
+    return bitstream.advance_aligned_bytes(reader.offset());
 }
 
 void JAMSubChannel0Tracker::on_packet_acked(std::uint64_t channel_token) noexcept {
@@ -366,6 +361,114 @@ void JAMSubChannel0Tracker::on_packet_dropped(std::uint64_t channel_token) {
         [](const JAMUdpQueuedMessage& a, const JAMUdpQueuedMessage& b) {
             return a.reliable_seq < b.reliable_seq;
         });
+}
+
+bool write_varint_18_24_32(
+    BitStreamWriter& bitstream,
+    std::uint32_t value) noexcept {
+
+    if (value < (1u << 18u)) {
+        return bitstream.write_bit(true) &&
+               bitstream.write_bits(value, 18u);
+    }
+    if (value < (1u << 24u)) {
+        return bitstream.write_bit(false) &&
+               bitstream.write_bit(true) &&
+               bitstream.write_bits(value, 24u);
+    }
+    return bitstream.write_bit(false) &&
+           bitstream.write_bit(false) &&
+           bitstream.write_bits(value, 32u);
+}
+
+bool read_varint_18_24_32(
+    BitStreamReader& bitstream,
+    std::uint32_t& out_value) noexcept {
+
+    bool b0 = false;
+    if (!bitstream.read_bit(b0)) return false;
+    if (b0) {
+        std::uint64_t val = 0;
+        if (!bitstream.read_bits(18u, val)) return false;
+        out_value = static_cast<std::uint32_t>(val);
+        return true;
+    }
+
+    bool b1 = false;
+    if (!bitstream.read_bit(b1)) return false;
+    if (b1) {
+        std::uint64_t val = 0;
+        if (!bitstream.read_bits(24u, val)) return false;
+        out_value = static_cast<std::uint32_t>(val);
+        return true;
+    }
+
+    std::uint64_t val = 0;
+    if (!bitstream.read_bits(32u, val)) return false;
+    out_value = static_cast<std::uint32_t>(val);
+    return true;
+}
+
+bool write_replicated_entity_id(
+    BitStreamWriter& bitstream,
+    std::uint32_t entity_id) noexcept {
+
+    const bool is_60000000 = ((entity_id & 0xF0000000u) == 0x60000000u);
+    if (!bitstream.write_bit(is_60000000)) {
+        return false;
+    }
+
+    const std::uint32_t low_id = entity_id & 0x1FFFFFFFu;
+    if (low_id <= 0xFFu) {
+        return bitstream.write_bit(false) &&
+               bitstream.write_bits(low_id, 8u);
+    }
+    if (low_id <= 0xFFFFu) {
+        return bitstream.write_bit(true) &&
+               bitstream.write_bit(false) &&
+               bitstream.write_bits(low_id, 16u);
+    }
+    return bitstream.write_bit(true) &&
+           bitstream.write_bit(true) &&
+           bitstream.write_bits(low_id, 32u);
+}
+
+bool read_replicated_entity_id(
+    BitStreamReader& bitstream,
+    std::uint32_t& out_entity_id) noexcept {
+
+    bool is_60000000 = false;
+    if (!bitstream.read_bit(is_60000000)) {
+        return false;
+    }
+    const std::uint32_t high_prefix = is_60000000 ? 0x60000000u : 0x40000000u;
+
+    bool b0 = false;
+    if (!bitstream.read_bit(b0)) {
+        return false;
+    }
+    if (!b0) {
+        std::uint64_t low = 0;
+        if (!bitstream.read_bits(8u, low)) return false;
+        out_entity_id = high_prefix | static_cast<std::uint32_t>(low);
+        return true;
+    }
+
+    bool b1 = false;
+    if (!bitstream.read_bit(b1)) {
+        return false;
+    }
+    if (!b1) {
+        std::uint64_t low = 0;
+        if (!bitstream.read_bits(16u, low)) return false;
+        out_entity_id = high_prefix | static_cast<std::uint32_t>(low);
+        return true;
+    }
+
+    std::uint64_t low = 0;
+    if (!bitstream.read_bits(32u, low)) return false;
+    out_entity_id = high_prefix | static_cast<std::uint32_t>(low);
+    return true;
 }
 
 } // namespace olympus::codec::v24919

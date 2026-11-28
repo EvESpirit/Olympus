@@ -308,7 +308,7 @@ static void test_athena_lobby_handshake_both_roles() {
         JAMObject decoded_0002{};
         verify(deserialize_jam_schema(r0002, desc_0002->fields, decoded_0002), "Client deserializes Athena Base_0x0002");
         const JAMObject* id_obj = decoded_0002.get_struct(0x68);
-        verify(id_obj != nullptr, "Base_0x0002 +0x68 connection ID struct present");
+        verify(id_obj != nullptr, "Base_0002 +0x68 connection ID struct present");
         const std::uint64_t athena_word0 = id_obj->get_uint(0x00);
         verify(((athena_word0 >> 40u) & 0xFFFFu) == 0x000Du,
                "CRITICAL (+0xC67442): Athena word0 resource_type MUST be 0x000D (Lobby)");
@@ -537,6 +537,255 @@ static void test_athena_live_loopback_tcp_socket() {
     server.stop();
 }
 
+static void test_chiron_bitstream_primitives() {
+    // 1. Test +0x102DFF0 varint {18, 24, 32} across all 3 tiers
+    const std::uint32_t test_ticks[] = {
+        0u,
+        1u,
+        3750u,             // < 2^18 (18-bit tier)
+        (1u << 18u) - 1u,  // max 18-bit tier
+        (1u << 18u),       // min 24-bit tier
+        (1u << 24u) - 1u,  // max 24-bit tier
+        (1u << 24u),       // min 32-bit tier
+        0xDEADBEEFu        // 32-bit tier
+    };
+
+    BitStreamWriter w;
+    for (std::uint32_t v : test_ticks) {
+        verify(write_varint_18_24_32(w, v), "write_varint_18_24_32");
+    }
+
+    // 2. Test Phase 3 EntityId (+0xC70392 + +0xF04FF0) across 8-bit, 16-bit, and 32-bit low IDs
+    const std::uint32_t test_ent_ids[] = {
+        0x40000001u, // 0x40000000 prefix, 8-bit low ID
+        0x400000FFu, // 0x40000000 prefix, max 8-bit low ID
+        0x6000072Du, // 0x60000000 prefix, 16-bit low ID
+        0x4000FFFFu, // 0x40000000 prefix, max 16-bit low ID
+        0x60123456u  // 0x60000000 prefix, 32-bit low ID
+    };
+    for (std::uint32_t eid : test_ent_ids) {
+        verify(write_replicated_entity_id(w, eid), "write_replicated_entity_id");
+    }
+
+    BitStreamReader r(w.bytes());
+    for (std::uint32_t expected : test_ticks) {
+        std::uint32_t actual = 0;
+        verify(read_varint_18_24_32(r, actual) && actual == expected, "read_varint_18_24_32 round-trip");
+    }
+    for (std::uint32_t expected : test_ent_ids) {
+        std::uint32_t actual = 0;
+        verify(read_replicated_entity_id(r, actual) && actual == expected, "read_replicated_entity_id round-trip");
+    }
+}
+
+static void test_chiron_ecs_sparse_set_and_damage() {
+    chiron::ChironEcsWorld world;
+    const auto player_ent = world.spawn_combat_actor(0x02E0000000000004ULL, 0u, false, 10.0f, 0.0f, -5.0f, 200.0f);
+    const auto bot_ent    = world.spawn_combat_actor(0x02E0000000000079ULL, 1u, true,  25.0f, 0.0f, -5.0f, 200.0f);
+
+    verify(player_ent == 0x40000001u && bot_ent == 0x40000002u, "Sequential 0x40000000 entity IDs");
+    verify(world.active_entities().size() == 2u, "2 active ECS entities");
+
+    auto* tf = world.transforms().find(player_ent);
+    verify(tf != nullptr, "Player transform exists");
+    tf->vel_x = 10.0f;
+    world.step_physics(0.5f);
+    verify(tf->pos_x == 15.0f, "Deterministic ECS velocity integration");
+
+    // Apply shield + armor + health damage mitigation
+    auto* bot_hp = world.healths().find(bot_ent);
+    verify(bot_hp != nullptr, "Bot health component exists");
+    bot_hp->armor_current = 50.0f;
+    bot_hp->armor_max     = 50.0f;
+    verify(world.apply_damage(bot_ent, 20.0f), "Apply 20 raw damage against armor");
+    // 20 raw damage against armor mitigates by 5 -> 15 armor damage -> 35 armor left, 200 HP left
+    verify(bot_hp->armor_current == 35.0f && bot_hp->hp_current == 200.0f && bot_hp->is_alive,
+           "Overwatch armor damage reduction (-5 per hit)");
+
+    verify(world.apply_damage(bot_ent, 300.0f), "Apply lethal damage");
+    verify(!bot_hp->is_alive && bot_hp->hp_current == 0.0f, "Bot marked dead at 0 HP");
+
+    verify(world.destroy_entity(player_ent), "Destroy player entity");
+    verify(world.transforms().find(player_ent) == nullptr && world.transforms().find(bot_ent) != nullptr,
+           "Sparse-set swap-and-pop preserves remaining entity lookup");
+}
+
+static void test_athena_to_chiron_live_udp_handoff_and_simulation() {
+    chiron::ChironConfig chiron_cfg{};
+    chiron_cfg.bind_address   = "127.0.0.1";
+    chiron_cfg.default_map_id = chiron::SimOpcodes::kDefaultPracticeRangeMapId;
+    chiron::ChironServer chiron(chiron_cfg);
+
+    verify(chiron.start_listening(0u), "ChironServer bind non-blocking UDP socket on loopback");
+    verify(chiron.bound_port() != 0u, "ChironServer bound to non-zero ephemeral UDP port");
+
+    // Spawn a local player actor and 2 Practice Range training bots in Chiron's ECS world
+    const auto e_player = chiron.world().spawn_combat_actor(0x02E0000000000004ULL, 0u, false, 0.0f, 0.0f, 0.0f, 200.0f);
+    const auto e_bot1   = chiron.world().spawn_combat_actor(0x02E0000000000079ULL, 1u, true, 12.0f, 0.0f, 4.0f, 200.0f);
+    const auto e_bot2   = chiron.world().spawn_combat_actor(0x02E0000000000079ULL, 1u, true, 18.0f, 0.0f, 4.0f, 200.0f);
+    (void)e_player;
+    (void)e_bot1;
+    (void)e_bot2;
+
+    // 1. Provision session credentials via Athena's 0x5078 handoff builder and register in Chiron
+    athena::AthenaConfig athena_cfg{};
+    athena_cfg.chiron_udp_port = chiron.bound_port();
+    athena::AthenaServer athena(athena_cfg);
+
+    std::array<std::uint8_t, HMAC_SHA1_KEY_SIZE> secret_key{};
+    for (std::size_t i = 0; i < secret_key.size(); ++i) {
+        secret_key[i] = static_cast<std::uint8_t>(0x30u + i);
+    }
+    const std::uint32_t session_token = 0x05A5A5A5u;
+    const auto handoff_5078 = athena.build_instance_handoff(1u, session_token, secret_key);
+
+    auto& chiron_sess = chiron.register_expected_session(handoff_5078.m_connectionToken, handoff_5078.m_secretKey, 1u);
+    verify(chiron_sess.state() == GCMSessionState::Listen, "Chiron session starts in Listen (0)");
+
+    // 2. Create simulated client UDP socket
+#if defined(_WIN32)
+    SOCKET client_udp = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    verify(client_udp != INVALID_SOCKET, "Create simulated client UDP socket");
+#else
+    int client_udp = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    verify(client_udp >= 0, "Create simulated client UDP socket");
+#endif
+
+    sockaddr_in chiron_addr{};
+    chiron_addr.sin_family = AF_INET;
+    chiron_addr.sin_port   = htons(chiron.bound_port());
+    ::inet_pton(AF_INET, "127.0.0.1", &chiron_addr.sin_addr);
+
+    // 3. Step 1 of GCM 3-Way Handshake (+0xE54470): Client sends SYN (seq=0, flags=0x01)
+    const auto syn_pkt = chiron::ChironGcmSession::build_client_datagram(
+        session_token, secret_key, GCMPacketType::ControlOrHandshake,
+        0u, 0u, 0ULL, GCMControlFlags::SYN);
+    ::sendto(client_udp, reinterpret_cast<const char*>(syn_pkt.data()), static_cast<int>(syn_pkt.size()),
+             0, reinterpret_cast<const sockaddr*>(&chiron_addr), sizeof(chiron_addr));
+
+    for (int i = 0; i < 10 && chiron_sess.state() == GCMSessionState::Listen; ++i) {
+        chiron.poll_once();
+    }
+    verify(chiron_sess.state() == GCMSessionState::SynReceived,
+           "Chiron session transitions to SynReceived (2) after Client SYN");
+    verify(chiron_sess.ack_num() == 1u && chiron_sess.window_state() == 1ULL,
+           "Chiron sets ack_num = 1 (latest_seq + 1) and window_state = 1");
+
+    // 4. Client receives Chiron's immediate SYN | ACK (0x03) reply
+    std::array<std::uint8_t, GCM_MAX_WIRE_MTU> rx_buf{};
+    sockaddr_in from_addr{};
+#if defined(_WIN32)
+    int from_len = sizeof(from_addr);
+#else
+    socklen_t from_len = sizeof(from_addr);
+#endif
+    const int syn_ack_len = ::recvfrom(
+        client_udp, reinterpret_cast<char*>(rx_buf.data()), static_cast<int>(rx_buf.size()),
+        0, reinterpret_cast<sockaddr*>(&from_addr), &from_len);
+    verify(syn_ack_len == static_cast<int>(GCM_HEADER_SIZE), "Client received 34-byte SYN|ACK from Chiron");
+    verify(verify_gcm_udp_packet(std::span<const std::uint8_t>(rx_buf.data(), static_cast<std::size_t>(syn_ack_len)), secret_key),
+           "Chiron SYN|ACK passes HMAC-SHA1-96 verification");
+
+    NativeGCMUdpHeader syn_ack_hdr{};
+    std::memcpy(&syn_ack_hdr, rx_buf.data(), sizeof(syn_ack_hdr));
+    verify((syn_ack_hdr.control_flags & (GCMControlFlags::SYN | GCMControlFlags::ACK)) ==
+               (GCMControlFlags::SYN | GCMControlFlags::ACK),
+           "Chiron reply has control_flags == SYN | ACK (0x03) (+0xE54537)");
+    verify(syn_ack_hdr.ack_num == 1u && syn_ack_hdr.window_state == 1ULL,
+           "Chiron SYN|ACK acknowledges client seq 0");
+
+    // 5. Step 3 of GCM 3-Way Handshake (+0xE5451B): Client sends ACK (seq=1, ack=1, window=1, flags=0x02)
+    const auto ack_pkt = chiron::ChironGcmSession::build_client_datagram(
+        session_token, secret_key, GCMPacketType::ControlOrHandshake,
+        1u, syn_ack_hdr.seq_num + 1u, 1ULL, GCMControlFlags::ACK);
+    ::sendto(client_udp, reinterpret_cast<const char*>(ack_pkt.data()), static_cast<int>(ack_pkt.size()),
+             0, reinterpret_cast<const sockaddr*>(&chiron_addr), sizeof(chiron_addr));
+
+    for (int i = 0; i < 10 && chiron_sess.state() != GCMSessionState::Established; ++i) {
+        chiron.poll_once();
+    }
+    verify(chiron_sess.state() == GCMSessionState::Established,
+           "Chiron session transitions to Established (3) and queues ClientInInstance Map Bootstrap");
+    verify(chiron_sess.subchannel0().pending_reliable_count() == 3u,
+           "Chiron queued 0x4F4C (LoadMap), 0x4F4D (SetFlags), and 0x4F50 (TickScale)");
+
+    // 6. Chiron steps Tick #1 and broadcasts SequencedSimulation (0x01) datagram over UDP!
+    verify(chiron.step_tick() == 1u, "Chiron broadcast Tick #1 simulation datagram");
+
+    const int sim1_len = ::recvfrom(
+        client_udp, reinterpret_cast<char*>(rx_buf.data()), static_cast<int>(rx_buf.size()),
+        0, reinterpret_cast<sockaddr*>(&from_addr), &from_len);
+    verify(sim1_len > static_cast<int>(GCM_HEADER_SIZE), "Client received Tick #1 SequencedSimulation datagram");
+
+    JAMSubChannel0Tracker client_sub0_rx;
+    chiron::DecodedSimulationDatagram decoded_sim1{};
+    verify(chiron::ChironGcmSession::decode_server_simulation_datagram(
+               std::span<const std::uint8_t>(rx_buf.data(), static_cast<std::size_t>(sim1_len)),
+               secret_key, client_sub0_rx, decoded_sim1),
+           "Client decoded Tick #1 simulation datagram (Phases 0, 1, 2, 3)");
+
+    verify(decoded_sim1.server_command_frame == 1u, "Phase 0 server_command_frame == 1");
+    verify(decoded_sim1.sys39_empty_flag == true, "Phase 1 Sub-Channel 4 empty flag == 1 (+0xC22111)");
+    verify(decoded_sim1.subchannel0_messages.size() == 3u, "Phase 1 Sub-Channel 0 delivered all 3 bootstrap messages");
+    verify(decoded_sim1.subchannel0_messages[0].full_opcode() == chiron::SimOpcodes::kClientInInstance_LoadMap_0x4F4C,
+           "Bootstrap msg[0] is ClientInInstance_0x4F4C (LoadMap)");
+    verify(decoded_sim1.subchannel0_messages[1].full_opcode() == chiron::SimOpcodes::kClientInInstance_SetFlags_0x4F4D,
+           "Bootstrap msg[1] is ClientInInstance_0x4F4D");
+    verify(decoded_sim1.subchannel0_messages[2].full_opcode() == chiron::SimOpcodes::kClientInInstance_TickScale_0x4F50,
+           "Bootstrap msg[2] is ClientInInstance_0x4F50");
+
+    // Verify 0x4F4C +0x68 Map Resource ID == 0x08000000000006E8ULL (+0xC65F00)
+    const JAMMessageDesc* desc_4f4c = find_jam_message_by_opcode(0x4F4Cu);
+    JAMCompactReader r4f4c(decoded_sim1.subchannel0_messages[0].compact_payload);
+    JAMObject obj_4f4c{};
+    verify(deserialize_jam_schema(r4f4c, desc_4f4c->fields, obj_4f4c), "Deserialize 0x4F4C payload");
+    verify(obj_4f4c.get_uint(0x68) == chiron::SimOpcodes::kDefaultPracticeRangeMapId,
+           "0x4F4C +0x68 Map Resource ID matches Practice Range (0x08000000000006E8)");
+
+    // Verify Phase 2 & Phase 3 replicated entity IDs (player + 2 bots)
+    verify(decoded_sim1.replicated_entities.size() == 3u &&
+           decoded_sim1.replicated_entities[0] == 0x40000001u &&
+           decoded_sim1.replicated_entities[1] == 0x40000002u &&
+           decoded_sim1.replicated_entities[2] == 0x40000003u,
+           "Phase 2/3 replicated all 3 ECS entities (0x40000001..0x40000003)");
+
+    // 7. Client sends SequencedSimulation datagram with ClientOutInstance_0x5460 (MapReady),
+    //    ClientOutInstance_0x546A (Hero Select), and Sub-Channel 3 client_cmd_frame = 77!
+    JAMSubChannel0Tracker client_sub0_tx;
+    JAMObject map_ready_msg{};
+    map_ready_msg.set_string(0x68, "Estadio_das_Ras");
+    verify(client_sub0_tx.queue_outbound_message(0x5460u, map_ready_msg, true), "Client queues 0x5460 MapReady");
+
+    JAMObject select_hero_msg{};
+    select_hero_msg.set_uint(0x68, 1u);
+    select_hero_msg.set_uint(0x6C, 0u);
+    select_hero_msg.set_uint(0x70, 0x02E0000000000004ULL); // Tracer STUHero ID
+    verify(client_sub0_tx.queue_outbound_message(0x546Au, select_hero_msg, true), "Client queues 0x546A HeroSelect");
+
+    const auto client_sim_pkt = chiron::ChironGcmSession::build_client_datagram(
+        session_token, secret_key, GCMPacketType::SequencedSimulation,
+        2u, decoded_sim1.header.seq_num + 1u, 0x03ULL, GCMControlFlags::ACK,
+        &client_sub0_tx, 77u);
+    ::sendto(client_udp, reinterpret_cast<const char*>(client_sim_pkt.data()), static_cast<int>(client_sim_pkt.size()),
+             0, reinterpret_cast<const sockaddr*>(&chiron_addr), sizeof(chiron_addr));
+
+    for (int i = 0; i < 10 && !chiron_sess.client_map_ready(); ++i) {
+        chiron.poll_once();
+    }
+    verify(chiron_sess.client_map_ready(), "Chiron processed ClientOutInstance_0x5460 (MapReady)");
+    verify(chiron_sess.selected_hero_id() == 0x02E0000000000004ULL, "Chiron recorded selected Hero STU ID");
+    verify(chiron_sess.acked_client_cmd_frame() == 77u, "Chiron updated Sub-Channel 3 acked_client_cmd_frame == 77");
+    verify(chiron_sess.subchannel0().in_flight_token_count() == 0u,
+           "Chiron sliding-window ACK freed in-flight bootstrap token");
+
+#if defined(_WIN32)
+    closesocket(client_udp);
+#else
+    close(client_udp);
+#endif
+    chiron.stop();
+}
+
 int main() {
     test_gcm_header_and_hmac();
     test_jam_bit_packed_bools_and_0x5078_parity();
@@ -545,6 +794,9 @@ int main() {
     test_tcp_24bit_framing_and_assembler();
     test_athena_lobby_handshake_both_roles();
     test_athena_live_loopback_tcp_socket();
-    std::printf("[PASS] All olympus::codec::v24919 & olympus::athena verification suites succeeded.\n");
+    test_chiron_bitstream_primitives();
+    test_chiron_ecs_sparse_set_and_damage();
+    test_athena_to_chiron_live_udp_handoff_and_simulation();
+    std::printf("[PASS] All olympus::codec::v24919, olympus::athena, & olympus::chiron verification suites succeeded.\n");
     return 0;
 }

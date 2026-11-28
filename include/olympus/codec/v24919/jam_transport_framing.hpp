@@ -132,4 +132,33 @@ private:
     std::map<std::uint32_t, JAMUdpQueuedMessage> inbound_reorder_buffer_; // [peer + 0x58]
 };
 
+// ------------------------------------------------------------------------------
+// 3. Simulation Datagram Bitstream Primitives (+0xC701D0, +0x102DFF0, +0xF04FF0)
+// ------------------------------------------------------------------------------
+// Matches +0x102DFF0 with descriptor +0x1736C58 = { 18, 24 }:
+// - val < (1 << 18): 1 bit (1) + 18 bits
+// - val < (1 << 24): 2 bits (0, 1) + 24 bits
+// - else:            2 bits (0, 0) + 32 bits (+0xF10E40)
+[[nodiscard]] bool write_varint_18_24_32(
+    BitStreamWriter& bitstream,
+    std::uint32_t value) noexcept;
+
+[[nodiscard]] bool read_varint_18_24_32(
+    BitStreamReader& bitstream,
+    std::uint32_t& out_value) noexcept;
+
+// Matches Phase 3 entity header (+0xC70392..+0xC7040C) and +0xF04FF0:
+// - 1 bit high prefix (0 -> 0x40000000, 1 -> 0x60000000)
+// - Low bits (+0xF04FF0):
+//   - low <= 0xFF:   1 bit (0) + 8 bits
+//   - low <= 0xFFFF: 2 bits (1, 0) + 16 bits
+//   - else:          2 bits (1, 1) + 32 bits
+[[nodiscard]] bool write_replicated_entity_id(
+    BitStreamWriter& bitstream,
+    std::uint32_t entity_id) noexcept;
+
+[[nodiscard]] bool read_replicated_entity_id(
+    BitStreamReader& bitstream,
+    std::uint32_t& out_entity_id) noexcept;
+
 } // namespace olympus::codec::v24919
