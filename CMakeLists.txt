@@ -31,6 +31,7 @@ add_library(olympus_codec_v24919 STATIC
     src/codec/v24919/jam_compact_codec.cpp
     src/codec/v24919/jam_schema_db_generated.cpp
     src/codec/v24919/jam_transport_framing.cpp
+    src/codec/v24919/sim_subchannels.cpp
 )
 target_include_directories(olympus_codec_v24919 PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include

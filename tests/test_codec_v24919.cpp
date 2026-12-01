@@ -1,5 +1,6 @@
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -11,6 +12,7 @@
 #include "olympus/codec/v24919/jam_compact_codec.hpp"
 #include "olympus/codec/v24919/jam_schema_db.hpp"
 #include "olympus/codec/v24919/jam_transport_framing.hpp"
+#include "olympus/codec/v24919/sim_subchannels.hpp"
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -786,6 +788,470 @@ static void test_athena_to_chiron_live_udp_handoff_and_simulation() {
     chiron.stop();
 }
 
+static void test_sim_subchannels_and_usercmd_parity() {
+    // 1. Varint {8,16,32} (+0x10707E0), {16,24,32} (+0x1070590), & zig-zag signed delta
+    {
+        BitStreamWriter w;
+        const std::uint32_t v8[]  = {0u, 255u, 256u, 65535u, 65536u, 0xCAFEBABEu};
+        const std::uint32_t v16[] = {0u, 65535u, 65536u, 0xFFFFFFu, 0x1000000u, 0x89ABCDEFu};
+        const std::int32_t  s32[] = {0, 1, -1, 127, -128, 30000, -30000, -2147483647, 2147483647};
+
+        for (std::uint32_t x : v8) verify(write_varint_8_16_32(w, x), "write_varint_8_16_32");
+        for (std::uint32_t x : v16) verify(write_varint_16_24_32(w, x), "write_varint_16_24_32");
+        for (std::int32_t x : s32) verify(write_signed_varint_delta(w, x), "write_signed_varint_delta");
+
+        BitStreamReader r(w.bytes());
+        for (std::uint32_t expected : v8) {
+            std::uint32_t actual = 0;
+            verify(read_varint_8_16_32(r, actual) && actual == expected, "read_varint_8_16_32");
+        }
+        for (std::uint32_t expected : v16) {
+            std::uint32_t actual = 0;
+            verify(read_varint_16_24_32(r, actual) && actual == expected, "read_varint_16_24_32");
+        }
+        for (std::int32_t expected : s32) {
+            std::int32_t actual = 0;
+            verify(read_signed_varint_delta(r, actual) && actual == expected, "read_signed_varint_delta");
+        }
+    }
+
+    // 2. C2S Sub-Channel 3 SimUserCmdBatch (+0xC25260 -> +0x100F1C0)
+    {
+        BitStreamWriter empty_w;
+        SimUserCmdBatch empty_in{};
+        verify(write_subchannel3_usercmd_batch(empty_w, empty_in), "Write empty UserCmd batch");
+        verify(empty_w.bit_offset() == 1u, "Empty UserCmd batch is 1 bit");
+
+        SimUserCmdBatch batch_in{};
+        batch_in.has_payload         = true;
+        batch_in.subtick_time_offset = 420u;
+
+        SimUserCmd c0{};
+        c0.command_frame  = 100u;
+        c0.aim_yaw_q16    = quantize_angle_i16(0.5f);
+        c0.aim_pitch_q16  = quantize_angle_i16(-0.25f);
+        c0.move_right     = -64;
+        c0.move_forward   = 127;
+        c0.buttons        = UserCmdButtons::kPrimaryFire | UserCmdButtons::kJump;
+        c0.checksum_or_seq = 0x1122u;
+
+        SimUserCmd c1 = c0;
+        c1.command_frame = 101u; // contiguous (+1 delta bit)
+        SimUserCmd c2 = c0;
+        c2.command_frame = 104u; // non-contiguous (full u32)
+        c2.buttons       = UserCmdButtons::kAbility1;
+
+        batch_in.cmds = {c0, c1, c2};
+
+        BitStreamWriter w;
+        verify(write_subchannel3_usercmd_batch(w, batch_in), "Write 3-cmd UserCmd batch");
+        verify(w.write_bits(0x55u, 8u), "Sentinel after UserCmd batch");
+
+        BitStreamReader r(w.bytes());
+        SimUserCmdBatch batch_out{};
+        verify(read_subchannel3_usercmd_batch(r, batch_out), "Read 3-cmd UserCmd batch");
+        verify(batch_out.has_payload && batch_out.subtick_time_offset == 420u, "UserCmd subtick offset");
+        verify(batch_out.cmds.size() == 3u, "UserCmd count");
+        verify(batch_out.cmds[0].command_frame == 100u &&
+                   batch_out.cmds[1].command_frame == 101u &&
+                   batch_out.cmds[2].command_frame == 104u,
+               "UserCmd frame deltas");
+        verify(std::abs(dequantize_angle_i16(batch_out.cmds[0].aim_yaw_q16) - 0.5f) < 1e-3f,
+               "UserCmd yaw dequantize");
+        verify(batch_out.cmds[0].buttons == (UserCmdButtons::kPrimaryFire | UserCmdButtons::kJump) &&
+                   batch_out.cmds[2].buttons == UserCmdButtons::kAbility1,
+               "UserCmd buttons");
+
+        std::uint64_t sentinel = 0;
+        verify(r.read_bits(8u, sentinel) && sentinel == 0x55u, "Exact bit alignment after UserCmd batch");
+    }
+
+    // 3. S2C Sub-Channel 1 Statescript Mirror (+0xD16770)
+    {
+        SubCh1StatescriptDelta s1{};
+        s1.has_update         = true;
+        s1.tick0              = 70000u;
+        s1.delta_tick         = 12u;
+        s1.has_owner          = true;
+        s1.owner_id           = 0x1234u;
+        s1.owner_flag         = true;
+        s1.payload_bit_length = 13u;
+        s1.payload_bytes      = {0xA5u, 0x1Bu};
+
+        BitStreamWriter w;
+        verify(write_subchannel1_delta(w, s1), "Write SubCh1");
+        verify(w.write_bits(0x3Cu, 6u), "Sentinel after SubCh1");
+
+        BitStreamReader r(w.bytes());
+        SubCh1StatescriptDelta s1_out{};
+        verify(read_subchannel1_delta(r, s1_out), "Read SubCh1");
+        verify(s1_out.has_update && s1_out.tick0 == 70000u && s1_out.delta_tick == 12u, "SubCh1 ticks");
+        verify(s1_out.has_owner && s1_out.owner_id == 0x1234u && s1_out.owner_flag, "SubCh1 owner");
+        verify(s1_out.payload_bit_length == 13u &&
+                   s1_out.payload_bytes[0] == 0xA5u &&
+                   (s1_out.payload_bytes[1] & 0x1Fu) == 0x1Bu,
+               "SubCh1 partial-byte bit payload");
+
+        std::uint64_t sentinel = 0;
+        verify(r.read_bits(6u, sentinel) && sentinel == 0x3Cu, "Exact alignment after SubCh1");
+    }
+
+    // 4. S2C Sub-Channel 2 (Projectile chain + Comp27), Sub-Channel 3 (MovDelta), Sub-Channel 4 (Spawn/Sync/Delete)
+    {
+        SubCh2Delta s2{};
+        s2.has_events = true;
+        s2.events.push_back(SubCh2ProjectileEvent{
+            0x40000001u, 1u, 0x40000002u, 1.0f, 2.0f, 3.0f, 0.0f, 0.0f, 1.0f, 55u});
+        s2.has_comp27               = true;
+        s2.comp27.ability_flags     = 0x7u;
+        s2.comp27.ammo_count        = 39u;
+        s2.comp27.max_ammo          = 40u;
+        s2.comp27.cooldown_remaining_sec = 0.125f;
+
+        MovementWireState base_mv{};
+        base_mv.pos_x = 1.0f;
+        base_mv.pos_z = 2.0f;
+        base_mv.rot_w = 1.0f;
+        base_mv.command_frame = 10u;
+
+        SubCh3MovementDelta s3_mv{};
+        s3_mv.has_movstate      = true;
+        s3_mv.has_baseline_tick = true;
+        s3_mv.baseline_tick     = 10u;
+        s3_mv.state             = base_mv;
+        s3_mv.state.pos_z       = 2.25f;
+        s3_mv.state.vel_z       = 5.5f;
+        s3_mv.state.move_flags  = 3u;
+        s3_mv.state.command_frame = 15u;
+
+        SubCh4Delta s4_del{};
+        s4_del.mode = SubCh4EntityMode::Delete;
+
+        BitStreamWriter w;
+        verify(write_subchannel2_delta(w, s2), "Write SubCh2");
+        verify(write_subchannel3_movement_delta(w, s3_mv, base_mv), "Write SubCh3");
+        verify(write_subchannel4_delta(w, s4_del), "Write SubCh4 Delete");
+        const std::size_t bits_before_del = w.bit_offset();
+        verify(w.write_bits(0x9Au, 8u), "Sentinel after SubCh4 Delete");
+
+        BitStreamReader r(w.bytes());
+        SubCh2Delta s2_out{};
+        SubCh3MovementDelta s3_out{};
+        SubCh4Delta s4_out{};
+        verify(read_subchannel2_delta(r, s2_out), "Read SubCh2");
+        verify(s2_out.has_events && s2_out.events.size() == 1u &&
+                   s2_out.events[0].target_entity_id == 0x40000002u,
+               "SubCh2 event round-trip");
+        verify(s2_out.has_comp27 && s2_out.comp27.ammo_count == 39u &&
+                   s2_out.comp27.ability_flags == 0x7u,
+               "SubCh2 comp27 round-trip");
+
+        verify(read_subchannel3_movement_delta(r, base_mv, s3_out), "Read SubCh3");
+        verify(s3_out.has_movstate && s3_out.has_baseline_tick && s3_out.baseline_tick == 10u,
+               "SubCh3 header");
+        verify(std::abs(s3_out.state.pos_z - 2.25f) < 1e-3f &&
+                   std::abs(s3_out.state.vel_z - 5.5f) < 1e-3f &&
+                   s3_out.state.move_flags == 3u &&
+                   s3_out.state.command_frame == 15u,
+               "SubCh3 delta movement reconstruction");
+
+        const std::size_t pos_before_del = r.bit_offset();
+        verify(read_subchannel4_delta(r, s4_out), "Read SubCh4 Delete");
+        verify(s4_out.mode == SubCh4EntityMode::Delete, "SubCh4 Delete mode");
+        verify(r.bit_offset() - pos_before_del == 2u, "SubCh4 Delete has NO 14-bit length field");
+        (void)bits_before_del;
+
+        std::uint64_t sentinel = 0;
+        verify(r.read_bits(8u, sentinel) && sentinel == 0x9Au, "Sentinel after SubCh4 Delete");
+    }
+}
+
+static void test_chiron_64tick_delta_compression_and_combat_loop() {
+    athena::AthenaServer athena{};
+    std::array<std::uint8_t, HMAC_SHA1_KEY_SIZE> hmac_key{};
+    for (std::size_t i = 0; i < hmac_key.size(); ++i) {
+        hmac_key[i] = static_cast<std::uint8_t>(0x30u + i);
+    }
+    const std::uint32_t session_token = 0x05551234u;
+
+    chiron::ChironConfig cfg{};
+    cfg.bind_address             = "127.0.0.1";
+    cfg.udp_port                 = 0u;
+    cfg.tick_rate_hz             = 62.5;
+    cfg.auto_spawn_on_hero_select = true;
+    cfg.practice_range_bot_count = 1u;
+
+    chiron::ChironServer chiron(cfg);
+    chiron::ChironGcmSession& sess = chiron.register_expected_session(session_token, hmac_key, 1u);
+    verify(chiron.start_listening(0u), "Start Unit4 Chiron UDP socket");
+
+#if defined(_WIN32)
+    SOCKET client_udp = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    verify(client_udp != INVALID_SOCKET, "Create Unit4 UDP client socket");
+    u_long nb = 1;
+    ioctlsocket(client_udp, FIONBIO, &nb);
+#else
+    int client_udp = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    verify(client_udp >= 0, "Create Unit4 UDP client socket");
+#endif
+
+    sockaddr_in srv_addr{};
+    srv_addr.sin_family = AF_INET;
+    srv_addr.sin_port   = htons(chiron.bound_port());
+    ::inet_pton(AF_INET, "127.0.0.1", &srv_addr.sin_addr);
+
+    auto send_pkt = [&](const std::vector<std::uint8_t>& p) {
+        (void)::sendto(
+            client_udp,
+            reinterpret_cast<const char*>(p.data()),
+            static_cast<int>(p.size()),
+            0,
+            reinterpret_cast<const sockaddr*>(&srv_addr),
+            sizeof(srv_addr));
+    };
+
+    auto recv_latest = [&](std::vector<std::uint8_t>& out_pkt) -> bool {
+        std::array<std::uint8_t, GCM_MAX_WIRE_MTU> buf{};
+        const int r = ::recvfrom(client_udp, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0, nullptr, nullptr);
+        if (r <= 0) return false;
+        out_pkt.assign(buf.begin(), buf.begin() + r);
+        return true;
+    };
+
+    std::uint32_t cli_seq     = 1u;
+    std::uint32_t cli_ack     = 0u;
+    std::uint64_t cli_win     = 0u;
+    auto record_srv_seq = [&](std::uint32_t srv_seq) {
+        if (cli_ack == 0u || srv_seq >= cli_ack) {
+            const std::uint32_t shift = (cli_ack == 0u) ? 64u : (srv_seq - cli_ack + 1u);
+            cli_win = (shift >= 64u) ? 1ULL : ((cli_win << shift) | 1ULL);
+            cli_ack = srv_seq + 1u;
+        } else {
+            const std::uint32_t k = (cli_ack - 1u) - srv_seq;
+            if (k < 64u) cli_win |= (1ULL << k);
+        }
+    };
+
+    // 1. 3-way GCM UDP Handshake
+    send_pkt(chiron::ChironGcmSession::build_client_datagram(
+        session_token, hmac_key, GCMPacketType::ControlOrHandshake,
+        cli_seq++, 0u, 0u, GCMControlFlags::SYN));
+    for (int i = 0; i < 10; ++i) (void)chiron.poll_once();
+
+    std::vector<std::uint8_t> pkt_syn_ack;
+    verify(recv_latest(pkt_syn_ack), "Receive SYN|ACK");
+    NativeGCMUdpHeader syn_ack_hdr{};
+    std::memcpy(&syn_ack_hdr, pkt_syn_ack.data(), sizeof(syn_ack_hdr));
+    record_srv_seq(syn_ack_hdr.seq_num);
+
+    // 2. Complete ACK + send MapReady (0x5460) + HeroSelect (0x546A)
+    send_pkt(chiron::ChironGcmSession::build_client_datagram(
+        session_token, hmac_key, GCMPacketType::ControlOrHandshake,
+        cli_seq++, cli_ack, cli_win, GCMControlFlags::ACK));
+    for (int i = 0; i < 10; ++i) (void)chiron.poll_once();
+
+    JAMSubChannel0Tracker client_sub0_tx{};
+    JAMSubChannel0Tracker client_sub0_rx{};
+    chiron::ClientReplicationTracker client_tracker{};
+
+    JAMObject msg_map_ready{};
+    msg_map_ready.set_string(0x68u, "PracticeRange");
+    verify(client_sub0_tx.queue_outbound_message(chiron::SimOpcodes::kClientOutInstance_MapReady_0x5460, msg_map_ready, true),
+           "Queue MapReady");
+    JAMObject msg_hero{};
+    JAMObject h_sub{};
+    h_sub.set_int(0x00u, 1);
+    msg_hero.set_struct(0x68u, std::move(h_sub));
+    msg_hero.set_uint(0x6Cu, 0u);
+    msg_hero.set_uint(0x70u, chiron::SimOpcodes::kDefaultHeroTracerId);
+    verify(client_sub0_tx.queue_outbound_message(chiron::SimOpcodes::kClientOutInstance_HeroSelect_0x546A, msg_hero, true),
+           "Queue HeroSelect");
+
+    send_pkt(chiron::ChironGcmSession::build_client_datagram(
+        session_token, hmac_key, GCMPacketType::SequencedSimulation,
+        cli_seq++, cli_ack, cli_win, GCMControlFlags::ACK, &client_sub0_tx, nullptr));
+    for (int i = 0; i < 10; ++i) (void)chiron.poll_once();
+
+    verify(sess.client_map_ready() && sess.match_actors_spawned(), "Match flow auto-spawn triggered");
+    const chiron::EntityId player_id = sess.player_entity_id();
+    verify(player_id != 0u && chiron.world().active_entities().size() == 2u,
+           "Auto-spawned player + 1 Practice Range bot");
+    const chiron::EntityId bot_id = (chiron.world().active_entities()[0] == player_id)
+                                        ? chiron.world().active_entities()[1]
+                                        : chiron.world().active_entities()[0];
+
+    // 3. Tick 1: Receive bootstrap + 0x61A8/0x61B1 + SubCh4 Spawns, then ACK tick 1
+    verify(chiron.step_tick() == 1u, "Step tick 1");
+    std::vector<std::uint8_t> dgram1;
+    verify(recv_latest(dgram1), "Receive tick 1 datagram");
+    chiron::DecodedSimulationDatagram dec1{};
+    verify(chiron::ChironGcmSession::decode_server_simulation_datagram(
+               dgram1, hmac_key, client_sub0_rx, client_tracker, dec1),
+           "Decode tick 1 datagram");
+    record_srv_seq(dec1.header.seq_num);
+
+    bool saw_61a8 = false, saw_61b1 = false;
+    for (const auto& m : dec1.subchannel0_messages) {
+        if (m.full_opcode() == chiron::SimOpcodes::kClientInCombat_GameSetup_0x61A8) saw_61a8 = true;
+        if (m.full_opcode() == chiron::SimOpcodes::kClientInCombat_RoundState_0x61B1) saw_61b1 = true;
+    }
+    verify(saw_61a8 && saw_61b1, "Match flow emitted 0x61A8 GameSetup & 0x61B1 RoundState");
+    verify(dec1.per_entity_deltas.size() == 2u &&
+               (dec1.per_entity_deltas[0].channel_mask & (1u << 4u)) != 0u &&
+               dec1.per_entity_deltas[0].subch4.mode == SubCh4EntityMode::Spawn,
+           "Tick 1 replicated SubCh4 Spawn for player & bot");
+
+    // Client ACKs tick 1 so server advances client_last_acked_tick_ = 1
+    send_pkt(chiron::ChironGcmSession::build_client_datagram(
+        session_token, hmac_key, GCMPacketType::ControlOrHandshake,
+        cli_seq++, cli_ack, cli_win, GCMControlFlags::ACK));
+    for (int i = 0; i < 10; ++i) (void)chiron.poll_once();
+    verify(sess.client_last_acked_tick() == 1u, "64-tick delta baseline updated to tick 1");
+
+    // 4. Tick 2 (Idle): zero movement, zero shots -> ch_mask MUST be 0 on both entities!
+    verify(chiron.step_tick() == 1u, "Step idle tick 2");
+    std::vector<std::uint8_t> dgram2;
+    verify(recv_latest(dgram2), "Receive tick 2 datagram");
+    chiron::DecodedSimulationDatagram dec2{};
+    verify(chiron::ChironGcmSession::decode_server_simulation_datagram(
+               dgram2, hmac_key, client_sub0_rx, client_tracker, dec2),
+           "Decode tick 2 datagram");
+    record_srv_seq(dec2.header.seq_num);
+    verify(dec2.per_entity_deltas.size() == 2u &&
+               dec2.per_entity_deltas[0].channel_mask == 0u &&
+               dec2.per_entity_deltas[1].channel_mask == 0u,
+           "64-tick delta compression emits ch_mask==0 when entity state is unchanged");
+
+    // 5. Combat Loop: Aim along +Z at bot at (0,0,12), move forward & fire 5 hits (5 * 40 = 200 dmg)
+    std::uint32_t next_cmd = 1u;
+    bool saw_damage_61a9 = false, saw_elim_61ab = false, saw_shot_subch2 = false, saw_mov_subch3 = false;
+    bool saw_bot_hp_160 = false;
+
+    for (int step = 0; step < 45 && !saw_elim_61ab; ++step) {
+        SimUserCmdBatch batch{};
+        batch.has_payload = true;
+        SimUserCmd cmd{};
+        cmd.command_frame = next_cmd++;
+        cmd.aim_yaw_q16   = quantize_angle_i16(0.0f);
+        cmd.aim_pitch_q16 = quantize_angle_i16(0.0f);
+        cmd.move_forward  = 127;
+        cmd.buttons       = UserCmdButtons::kPrimaryFire;
+        batch.cmds.push_back(cmd);
+
+        send_pkt(chiron::ChironGcmSession::build_client_datagram(
+            session_token, hmac_key, GCMPacketType::SequencedSimulation,
+            cli_seq++, cli_ack, cli_win, GCMControlFlags::ACK, nullptr, &batch));
+        for (int i = 0; i < 5; ++i) (void)chiron.poll_once();
+
+        verify(chiron.step_tick() == 1u, "Step combat tick");
+        std::vector<std::uint8_t> dgram;
+        verify(recv_latest(dgram), "Receive combat tick datagram");
+        chiron::DecodedSimulationDatagram dec{};
+        verify(chiron::ChironGcmSession::decode_server_simulation_datagram(
+                   dgram, hmac_key, client_sub0_rx, client_tracker, dec),
+               "Decode combat tick datagram");
+        record_srv_seq(dec.header.seq_num);
+
+        for (const auto& m : dec.subchannel0_messages) {
+            if (m.full_opcode() == chiron::SimOpcodes::kClientInCombat_Damage_0x61A9) saw_damage_61a9 = true;
+            if (m.full_opcode() == chiron::SimOpcodes::kClientInCombat_Elimination_0x61AB) saw_elim_61ab = true;
+        }
+        for (const auto& d : dec.per_entity_deltas) {
+            if (d.entity_id == player_id &&
+                (d.channel_mask & (1u << 2u)) != 0u &&
+                d.subch2.has_events &&
+                !d.subch2.events.empty() &&
+                d.subch2.events[0].target_entity_id == bot_id) {
+                saw_shot_subch2 = true;
+            }
+            if (d.entity_id == player_id &&
+                (d.channel_mask & (1u << 3u)) != 0u &&
+                d.subch3.has_movstate &&
+                d.subch3.has_baseline_tick &&
+                d.subch3.state.pos_z > 0.0f) {
+                saw_mov_subch3 = true;
+            }
+            if (d.entity_id == bot_id &&
+                (d.channel_mask & (1u << 4u)) != 0u &&
+                d.subch4.mode == SubCh4EntityMode::ComponentSync) {
+                for (const auto& sl : d.subch4.component_slots) {
+                    if (sl.slot_idx == static_cast<std::uint8_t>(SubCh4ComponentSlot::CombatHealth) &&
+                        std::abs(sl.health - 160.0f) < 0.01f) {
+                        saw_bot_hp_160 = true;
+                    }
+                }
+            }
+        }
+    }
+
+    verify(saw_shot_subch2, "SubCh 2A replicated hitscan shot targeting Practice Range bot");
+    verify(saw_mov_subch3, "SubCh 3 replicated player delta movement along +Z against ACKed baseline");
+    verify(saw_bot_hp_160, "SubCh 4 ComponentSync synced bot HP == 160 after first hit");
+    verify(saw_damage_61a9, "SubCh 0 emitted ClientInCombat_0x61A9 (Damage)");
+    verify(saw_elim_61ab, "SubCh 0 emitted ClientInCombat_0x61AB (Elimination)");
+    const auto* dead_bot_hp = chiron.world().healths().find(bot_id);
+    verify(dead_bot_hp && !dead_bot_hp->is_alive && dead_bot_hp->hp_current == 0.0f,
+           "Eliminated bot is dead with 0 HP");
+
+    // 6. Auto-Respawn Loop (~2.0s = 125 ticks at 62.5 Hz) -> verify 0x61AA + full HP restoration
+    bool saw_respawn_61aa = false;
+    for (int step = 0; step < 140 && !saw_respawn_61aa; ++step) {
+        SimUserCmdBatch idle_batch{};
+        idle_batch.has_payload = true;
+        SimUserCmd idle_cmd{};
+        idle_cmd.command_frame = next_cmd++;
+        idle_batch.cmds.push_back(idle_cmd);
+        send_pkt(chiron::ChironGcmSession::build_client_datagram(
+            session_token, hmac_key, GCMPacketType::SequencedSimulation,
+            cli_seq++, cli_ack, cli_win, GCMControlFlags::ACK, nullptr, &idle_batch));
+        for (int i = 0; i < 3; ++i) (void)chiron.poll_once();
+
+        (void)chiron.step_tick();
+        std::vector<std::uint8_t> dgram;
+        verify(recv_latest(dgram), "Receive respawn loop tick");
+        chiron::DecodedSimulationDatagram dec{};
+        verify(chiron::ChironGcmSession::decode_server_simulation_datagram(
+                   dgram, hmac_key, client_sub0_rx, client_tracker, dec),
+               "Decode respawn loop tick");
+        record_srv_seq(dec.header.seq_num);
+        for (const auto& m : dec.subchannel0_messages) {
+            if (m.full_opcode() == chiron::SimOpcodes::kClientInCombat_HealRespawn_0x61AA) {
+                saw_respawn_61aa = true;
+            }
+        }
+    }
+    verify(saw_respawn_61aa, "Respawn timer emitted ClientInCombat_0x61AA");
+    const auto* respawned_hp = chiron.world().healths().find(bot_id);
+    verify(respawned_hp && respawned_hp->is_alive && respawned_hp->hp_current == 200.0f,
+           "Respawned bot restored to full 200 HP");
+
+    // 7. Entity Destruction -> SubCh4EntityMode::Delete
+    verify(chiron.world().destroy_entity(bot_id), "Destroy bot entity");
+    (void)chiron.step_tick();
+    std::vector<std::uint8_t> dgram_del;
+    verify(recv_latest(dgram_del), "Receive destroy tick datagram");
+    chiron::DecodedSimulationDatagram dec_del{};
+    verify(chiron::ChironGcmSession::decode_server_simulation_datagram(
+               dgram_del, hmac_key, client_sub0_rx, client_tracker, dec_del),
+           "Decode destroy tick datagram");
+    bool saw_subch4_delete = false;
+    for (const auto& d : dec_del.per_entity_deltas) {
+        if (d.entity_id == bot_id &&
+            (d.channel_mask & (1u << 4u)) != 0u &&
+            d.subch4.mode == SubCh4EntityMode::Delete) {
+            saw_subch4_delete = true;
+        }
+    }
+    verify(saw_subch4_delete, "SubCh 4 replicated DeleteEntity (mode=3) upon entity destruction");
+
+#if defined(_WIN32)
+    closesocket(client_udp);
+#else
+    close(client_udp);
+#endif
+    chiron.stop();
+}
+
 int main() {
     test_gcm_header_and_hmac();
     test_jam_bit_packed_bools_and_0x5078_parity();
@@ -797,6 +1263,8 @@ int main() {
     test_chiron_bitstream_primitives();
     test_chiron_ecs_sparse_set_and_damage();
     test_athena_to_chiron_live_udp_handoff_and_simulation();
+    test_sim_subchannels_and_usercmd_parity();
+    test_chiron_64tick_delta_compression_and_combat_loop();
     std::printf("[PASS] All olympus::codec::v24919, olympus::athena, & olympus::chiron verification suites succeeded.\n");
     return 0;
 }
