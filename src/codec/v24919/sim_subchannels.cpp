@@ -10,6 +10,20 @@ namespace {
 
 constexpr float kPiFloat = 3.14159265358979323846f;
 
+[[nodiscard]] constexpr std::uint8_t compute_usercmd_delta_mask(
+    const SimUserCmd& cur,
+    const SimUserCmd& prev) noexcept {
+    std::uint8_t mask = 0u;
+    if (cur.aim_yaw_q16 != prev.aim_yaw_q16)         mask |= 0x01u;
+    if (cur.aim_pitch_q16 != prev.aim_pitch_q16)     mask |= 0x02u;
+    if (cur.move_right != prev.move_right)           mask |= 0x04u;
+    if (cur.move_forward != prev.move_forward)       mask |= 0x08u;
+    if (cur.buttons != prev.buttons)                 mask |= 0x10u;
+    if (cur.action_flags != prev.action_flags)       mask |= 0x20u;
+    if (cur.checksum_or_seq != prev.checksum_or_seq) mask |= 0x40u;
+    return mask;
+}
+
 [[nodiscard]] bool append_writer_bits(BitStreamWriter& dst, const BitStreamWriter& src) noexcept {
     const std::size_t total_bits = src.bit_offset();
     const auto bytes             = src.bytes();
@@ -335,39 +349,46 @@ bool write_subchannel3_usercmd_batch(
         return false;
     }
 
+    // Matches +0xC253D0 -> (+0x100F1C0 -> +0x100EE90):
+    //   u16 subtick_time_offset
+    //   u8  count
+    //   for i in 0..count-1:
+    //     u32 command_frame (always 32 bits, no is_next bit)
+    //     if i == 0: no delta_flags byte; all 7 fields written via +0x100EE90 + u16 checksum_or_seq
+    //     if i >  0: u8 delta_flags, then only fields whose mask bit (0x01..0x40) differs from prev
     BitStreamWriter inner_writer(1302u);
     if (!write_u16(inner_writer, batch.subtick_time_offset) ||
         !write_u8(inner_writer, static_cast<std::uint8_t>(batch.cmds.size()))) {
         return false;
     }
 
-    std::uint32_t prev_frame = 0;
     for (std::size_t i = 0; i < batch.cmds.size(); ++i) {
         const SimUserCmd& cmd = batch.cmds[i];
+        if (!write_u32(inner_writer, cmd.command_frame)) {
+            return false;
+        }
         if (i == 0u) {
-            if (!write_u32(inner_writer, cmd.command_frame)) {
+            if (!write_i16(inner_writer, cmd.aim_yaw_q16) ||
+                !write_i16(inner_writer, cmd.aim_pitch_q16) ||
+                !write_i8(inner_writer, cmd.move_right) ||
+                !write_i8(inner_writer, cmd.move_forward) ||
+                !write_u16(inner_writer, cmd.buttons) ||
+                !write_u8(inner_writer, cmd.action_flags) ||
+                !write_u16(inner_writer, cmd.checksum_or_seq)) {
                 return false;
             }
         } else {
-            const bool is_next = (cmd.command_frame == prev_frame + 1u);
-            if (!inner_writer.write_bit(is_next)) {
+            const std::uint8_t mask = compute_usercmd_delta_mask(cmd, batch.cmds[i - 1u]);
+            if (!write_u8(inner_writer, mask)) {
                 return false;
             }
-            if (!is_next && !write_u32(inner_writer, cmd.command_frame)) {
-                return false;
-            }
-        }
-        prev_frame = cmd.command_frame;
-
-        if (!write_u8(inner_writer, cmd.delta_flags) ||
-            !write_i16(inner_writer, cmd.aim_yaw_q16) ||
-            !write_i16(inner_writer, cmd.aim_pitch_q16) ||
-            !write_i8(inner_writer, cmd.move_right) ||
-            !write_i8(inner_writer, cmd.move_forward) ||
-            !write_u16(inner_writer, cmd.buttons) ||
-            !write_u8(inner_writer, cmd.action_flags) ||
-            !write_u16(inner_writer, cmd.checksum_or_seq)) {
-            return false;
+            if ((mask & 0x01u) != 0u && !write_i16(inner_writer, cmd.aim_yaw_q16)) return false;
+            if ((mask & 0x02u) != 0u && !write_i16(inner_writer, cmd.aim_pitch_q16)) return false;
+            if ((mask & 0x04u) != 0u && !write_i8(inner_writer, cmd.move_right)) return false;
+            if ((mask & 0x08u) != 0u && !write_i8(inner_writer, cmd.move_forward)) return false;
+            if ((mask & 0x10u) != 0u && !write_u16(inner_writer, cmd.buttons)) return false;
+            if ((mask & 0x20u) != 0u && !write_u8(inner_writer, cmd.action_flags)) return false;
+            if ((mask & 0x40u) != 0u && !write_u16(inner_writer, cmd.checksum_or_seq)) return false;
         }
     }
 
@@ -404,35 +425,33 @@ bool read_subchannel3_usercmd_batch(
     }
 
     out_batch.cmds.reserve(count);
-    std::uint32_t prev_frame = 0;
     for (std::uint8_t i = 0; i < count; ++i) {
-        SimUserCmd cmd{};
+        SimUserCmd cmd = (i == 0u) ? SimUserCmd{} : out_batch.cmds.back();
+        if (!read_u32(reader, cmd.command_frame)) {
+            return false;
+        }
         if (i == 0u) {
-            if (!read_u32(reader, cmd.command_frame)) {
+            cmd.delta_flags = 0x7Fu;
+            if (!read_i16(reader, cmd.aim_yaw_q16) ||
+                !read_i16(reader, cmd.aim_pitch_q16) ||
+                !read_i8(reader, cmd.move_right) ||
+                !read_i8(reader, cmd.move_forward) ||
+                !read_u16(reader, cmd.buttons) ||
+                !read_u8(reader, cmd.action_flags) ||
+                !read_u16(reader, cmd.checksum_or_seq)) {
                 return false;
             }
         } else {
-            bool is_next = false;
-            if (!reader.read_bit(is_next)) {
+            if (!read_u8(reader, cmd.delta_flags)) {
                 return false;
             }
-            if (is_next) {
-                cmd.command_frame = prev_frame + 1u;
-            } else if (!read_u32(reader, cmd.command_frame)) {
-                return false;
-            }
-        }
-        prev_frame = cmd.command_frame;
-
-        if (!read_u8(reader, cmd.delta_flags) ||
-            !read_i16(reader, cmd.aim_yaw_q16) ||
-            !read_i16(reader, cmd.aim_pitch_q16) ||
-            !read_i8(reader, cmd.move_right) ||
-            !read_i8(reader, cmd.move_forward) ||
-            !read_u16(reader, cmd.buttons) ||
-            !read_u8(reader, cmd.action_flags) ||
-            !read_u16(reader, cmd.checksum_or_seq)) {
-            return false;
+            if ((cmd.delta_flags & 0x01u) != 0u && !read_i16(reader, cmd.aim_yaw_q16)) return false;
+            if ((cmd.delta_flags & 0x02u) != 0u && !read_i16(reader, cmd.aim_pitch_q16)) return false;
+            if ((cmd.delta_flags & 0x04u) != 0u && !read_i8(reader, cmd.move_right)) return false;
+            if ((cmd.delta_flags & 0x08u) != 0u && !read_i8(reader, cmd.move_forward)) return false;
+            if ((cmd.delta_flags & 0x10u) != 0u && !read_u16(reader, cmd.buttons)) return false;
+            if ((cmd.delta_flags & 0x20u) != 0u && !read_u8(reader, cmd.action_flags)) return false;
+            if ((cmd.delta_flags & 0x40u) != 0u && !read_u16(reader, cmd.checksum_or_seq)) return false;
         }
         out_batch.cmds.push_back(cmd);
     }

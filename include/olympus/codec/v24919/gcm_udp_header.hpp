@@ -38,7 +38,7 @@ enum class GCMSessionState : std::uint8_t {
 
 #pragma pack(push, 1)
 struct NativeGCMUdpHeader {
-    std::uint8_t  hmac_sha1_96[12];     // +0x00..+0x0B: HMAC-SHA1-96 over pkt[0x0C..end]
+    std::uint8_t  hmac_sha1_96[12];     // +0x00..+0x0B: HMAC-MD5-96 over pkt[0x0C..end] (+0xE535A0 + +0x1350E20/E50/4C0)
     std::uint32_t flags_and_session_id; // +0x0C..+0x0F: (session_token_28bit << 4) | (pkt_type & 0x0F)
     std::uint32_t seq_num;              // +0x10..+0x13: Sender sequence number
     std::uint32_t ack_num;              // +0x14..+0x17: Latest remote sequence number received

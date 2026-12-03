@@ -12,6 +12,8 @@
 #include "olympus/codec/v24919/jam_compact_codec.hpp"
 #include "olympus/codec/v24919/jam_schema_db.hpp"
 #include "olympus/codec/v24919/jam_transport_framing.hpp"
+#include "olympus/codec/v24919/panama_cipher.hpp"
+#include "olympus/codec/v24919/sha256.hpp"
 #include "olympus/codec/v24919/sim_subchannels.hpp"
 
 #if defined(_WIN32)
@@ -59,6 +61,33 @@ static void test_gcm_header_and_hmac() {
     // Tamper with 1 bit of payload -> verification must fail
     pkt.back() ^= 0x01u;
     verify(!verify_gcm_udp_packet(pkt, key), "Tampered GCM packet must fail HMAC");
+
+    // Verify RFC 1321 MD5 ("abc") and RFC 2202 Test Case 2 HMAC-MD5 ("Jefe" -> "what do ya want for nothing?")
+    {
+        const std::array<std::uint8_t, 3> abc{ 'a', 'b', 'c' };
+        std::array<std::uint8_t, MD5_DIGEST_SIZE_BYTES> md5_abc{};
+        compute_md5(abc, md5_abc);
+        const std::array<std::uint8_t, 16> expected_abc{
+            0x90u, 0x01u, 0x50u, 0x98u, 0x3Cu, 0xD2u, 0x4Fu, 0xB0u,
+            0xD6u, 0x96u, 0x3Fu, 0x7Du, 0x28u, 0xE1u, 0x7Fu, 0x72u
+        };
+        verify(md5_abc == expected_abc, "RFC 1321 MD5('abc') digest parity");
+
+        std::array<std::uint8_t, HMAC_MD5_KEY_SIZE> jefe_key{};
+        jefe_key[0] = 'J';
+        jefe_key[1] = 'e';
+        jefe_key[2] = 'f';
+        jefe_key[3] = 'e';
+        const char* msg_str = "what do ya want for nothing?";
+        const auto msg_span = std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(msg_str), 28u);
+        std::array<std::uint8_t, HMAC_MD5_96_TAG_SIZE> hmac96_tag{};
+        compute_hmac_md5_96(jefe_key, msg_span, hmac96_tag);
+        const std::array<std::uint8_t, 12> expected_jefe96{
+            0x75u, 0x0Cu, 0x78u, 0x3Eu, 0x6Au, 0xB0u, 0xB5u, 0x03u, 0xEAu, 0xA8u, 0x6Eu, 0x31u
+        };
+        verify(hmac96_tag == expected_jefe96, "RFC 2202 HMAC-MD5-96 ('Jefe') parity");
+    }
 }
 
 static void test_jam_bit_packed_bools_and_0x5078_parity() {
@@ -836,10 +865,10 @@ static void test_sim_subchannels_and_usercmd_parity() {
         c0.checksum_or_seq = 0x1122u;
 
         SimUserCmd c1 = c0;
-        c1.command_frame = 101u; // contiguous (+1 delta bit)
+        c1.command_frame = 101u; // delta_flags == 0x00 (all input fields unchanged -> 0 field bytes!)
         SimUserCmd c2 = c0;
-        c2.command_frame = 104u; // non-contiguous (full u32)
-        c2.buttons       = UserCmdButtons::kAbility1;
+        c2.command_frame = 104u;
+        c2.buttons       = UserCmdButtons::kAbility1; // delta_flags == 0x10 (only u16 buttons!)
 
         batch_in.cmds = {c0, c1, c2};
 
@@ -855,15 +884,59 @@ static void test_sim_subchannels_and_usercmd_parity() {
         verify(batch_out.cmds[0].command_frame == 100u &&
                    batch_out.cmds[1].command_frame == 101u &&
                    batch_out.cmds[2].command_frame == 104u,
-               "UserCmd frame deltas");
-        verify(std::abs(dequantize_angle_i16(batch_out.cmds[0].aim_yaw_q16) - 0.5f) < 1e-3f,
-               "UserCmd yaw dequantize");
+               "UserCmd frame numbers");
+        verify(batch_out.cmds[1].delta_flags == 0x00u &&
+                   batch_out.cmds[2].delta_flags == 0x10u,
+               "UserCmd delta_flags match +0x100F1C0 bitmask");
+        verify(std::abs(dequantize_angle_i16(batch_out.cmds[0].aim_yaw_q16) - 0.5f) < 1e-3f &&
+                   batch_out.cmds[1].aim_yaw_q16 == c0.aim_yaw_q16 &&
+                   batch_out.cmds[1].move_right == -64 &&
+                   batch_out.cmds[1].checksum_or_seq == 0x1122u &&
+                   batch_out.cmds[2].move_forward == 127,
+               "UserCmd baseline and delta inheritance");
         verify(batch_out.cmds[0].buttons == (UserCmdButtons::kPrimaryFire | UserCmdButtons::kJump) &&
+                   batch_out.cmds[1].buttons == (UserCmdButtons::kPrimaryFire | UserCmdButtons::kJump) &&
                    batch_out.cmds[2].buttons == UserCmdButtons::kAbility1,
                "UserCmd buttons");
 
         std::uint64_t sentinel = 0;
         verify(r.read_bits(8u, sentinel) && sentinel == 0x55u, "Exact bit alignment after UserCmd batch");
+
+        // Verify hand-built native +0xC253D0 -> +0x100F1C0 bitstream (2 cmds: cmd0 full without delta byte, cmd1 delta=0x14 move_right+buttons)
+        BitStreamWriter raw_inner;
+        verify(write_u16(raw_inner, 17u) && write_u8(raw_inner, 2u) &&
+                   write_u32(raw_inner, 500u) &&
+                   write_i16(raw_inner, -1234) && write_i16(raw_inner, 567) &&
+                   write_i8(raw_inner, -127) && write_i8(raw_inner, 100) &&
+                   write_u16(raw_inner, 0x0001u) && write_u8(raw_inner, 3u) &&
+                   write_u16(raw_inner, 0xABCDu) &&
+                   write_u32(raw_inner, 501u) && write_u8(raw_inner, 0x14u) &&
+                   write_i8(raw_inner, 64) && write_u16(raw_inner, 0x0008u),
+               "Construct raw native +0x100F1C0 batch");
+        BitStreamWriter native_pkt;
+        verify(native_pkt.write_bit(true) && write_u32(native_pkt, static_cast<std::uint32_t>(raw_inner.bit_offset())),
+               "Write native SubCh3 header");
+        for (std::size_t bi = 0; bi < raw_inner.bit_offset(); ++bi) {
+            const bool b = ((raw_inner.bytes()[bi >> 3u] >> (bi & 7u)) & 1u) != 0u;
+            verify(native_pkt.write_bit(b), "Copy native inner bit");
+        }
+        verify(native_pkt.write_bits(0xA5u, 8u), "Write trailing byte");
+        BitStreamReader nr(native_pkt.bytes());
+        SimUserCmdBatch native_out{};
+        verify(read_subchannel3_usercmd_batch(nr, native_out), "Decode native +0x100F1C0 batch");
+        std::uint64_t nr_tail = 0;
+        verify(native_out.cmds.size() == 2u &&
+                   native_out.cmds[0].command_frame == 500u &&
+                   native_out.cmds[0].aim_yaw_q16 == -1234 &&
+                   native_out.cmds[0].move_right == -127 &&
+                   native_out.cmds[1].command_frame == 501u &&
+                   native_out.cmds[1].aim_yaw_q16 == -1234 &&
+                   native_out.cmds[1].move_right == 64 &&
+                   native_out.cmds[1].move_forward == 100 &&
+                   native_out.cmds[1].buttons == 0x0008u &&
+                   native_out.cmds[1].checksum_or_seq == 0xABCDu &&
+                   nr.read_bits(8u, nr_tail) && nr_tail == 0xA5u,
+               "Native +0x100F1C0 field inheritance and exact bit alignment");
     }
 
     // 3. S2C Sub-Channel 1 Statescript Mirror (+0xD16770)
@@ -1252,6 +1325,85 @@ static void test_chiron_64tick_delta_compression_and_combat_loop() {
     chiron.stop();
 }
 
+static void test_sha256_hmac_rsa2048_and_panama() {
+    // 1. SHA-256 NIST vector: "abc"
+    const std::array<std::uint8_t, 3> abc{'a', 'b', 'c'};
+    std::array<std::uint8_t, 32> digest{};
+    compute_sha256(abc, digest);
+    const std::array<std::uint8_t, 32> expected_abc{
+        0xBA, 0x78, 0x16, 0xBF, 0x8F, 0x01, 0xCF, 0xEA,
+        0x41, 0x41, 0x40, 0xDE, 0x5D, 0xAE, 0x22, 0x23,
+        0xB0, 0x03, 0x61, 0xA3, 0x96, 0x17, 0x7A, 0x9C,
+        0xB4, 0x10, 0xFF, 0x61, 0xF2, 0x00, 0x15, 0xAD,
+    };
+    verify(digest == expected_abc, "SHA-256('abc') NIST KAT matches");
+
+    // 2. HMAC-SHA256 RFC 4231 Test Case 2
+    const char* key_str  = "Jefe";
+    const char* data_str = "what do ya want for nothing?";
+    std::array<std::uint8_t, 32> mac{};
+    compute_hmac_sha256(
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(key_str), 4),
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(data_str), 28),
+        mac);
+    const std::array<std::uint8_t, 32> expected_rfc4231_tc2{
+        0x5B, 0xDC, 0xC1, 0x46, 0xBF, 0x60, 0x75, 0x4E,
+        0x6A, 0x04, 0x24, 0x26, 0x08, 0x95, 0x75, 0xC7,
+        0x5A, 0x00, 0x3F, 0x08, 0x9D, 0x27, 0x39, 0x83,
+        0x9D, 0xEC, 0x58, 0xB9, 0x64, 0xEC, 0x38, 0x43,
+    };
+    verify(mac == expected_rfc4231_tc2, "HMAC-SHA256 RFC 4231 Test Case 2 matches");
+
+    // 3. RSA-2048 little-endian modexp sign -> verify roundtrip (e = 65537)
+    const auto& kp = dev_lobby_rsa_keypair();
+    verify((kp.modulus_le[0] & 1u) == 1u && kp.modulus_le[255] >= 0x80u, "RSA-2048 modulus is 2048-bit odd");
+    std::array<std::uint8_t, 256> msg_le{};
+    msg_le[0] = 0x01u;
+    msg_le[1] = 127u;
+    msg_le[2] = 0u;
+    msg_le[3] = 0u;
+    msg_le[4] = 1u;
+    msg_le[5] = static_cast<std::uint8_t>(3724u & 0xFFu);
+    msg_le[6] = static_cast<std::uint8_t>(3724u >> 8u);
+    msg_le[254] = 0x5Au;
+    msg_le[255] = 0x00u; // strictly < modulus
+
+    std::array<std::uint8_t, 256> sig_le{};
+    verify(rsa2048_modexp_le(msg_le, kp.private_exp_le, kp.modulus_le, sig_le), "RSA-2048 private sign succeeds");
+    std::array<std::uint8_t, 256> recovered_le{};
+    verify(rsa2048_modexp_le(sig_le, kp.public_exp_le, kp.modulus_le, recovered_le), "RSA-2048 public verify succeeds");
+    verify(recovered_le == msg_le, "RSA-2048 LE sign/verify roundtrip recovers exact plaintext");
+
+    // 4. PanamaCipher symmetry across 1024-byte keystream buffer refills and chunk boundaries
+    std::array<std::uint8_t, 32> key{};
+    for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::uint8_t>(0xA5u ^ i);
+
+    PanamaCipher enc1, enc2, dec;
+    enc1.init(key, nullptr);
+    enc2.init(key, key.data()); // +0x1362400 aliases iv=nullptr to key
+    dec.init(key, nullptr);
+
+    std::vector<std::uint8_t> plain(2500u);
+    for (std::size_t i = 0; i < plain.size(); ++i) plain[i] = static_cast<std::uint8_t>((i * 37u + 11u) & 0xFFu);
+
+    std::vector<std::uint8_t> ct1 = plain;
+    enc1.crypt_inplace(ct1);
+    verify(ct1 != plain, "Panama ciphertext mutates plaintext");
+
+    std::vector<std::uint8_t> ct2 = plain;
+    std::size_t off = 0;
+    const std::array<std::size_t, 6> chunks{17u, 292u, 715u, 1u, 1023u, 452u};
+    for (std::size_t len : chunks) {
+        enc2.crypt_inplace(std::span<std::uint8_t>(ct2.data() + off, len));
+        off += len;
+    }
+    verify(off == ct2.size() && ct1 == ct2, "Panama keystream identical for iv=nullptr vs iv=key and arbitrary chunks");
+
+    dec.crypt_inplace(std::span<std::uint8_t>(ct2.data(), 1024u));
+    dec.crypt_inplace(std::span<std::uint8_t>(ct2.data() + 1024u, ct2.size() - 1024u));
+    verify(ct2 == plain, "Panama decryption across 1024B boundary recovers exact plaintext");
+}
+
 int main() {
     test_gcm_header_and_hmac();
     test_jam_bit_packed_bools_and_0x5078_parity();
@@ -1265,6 +1417,7 @@ int main() {
     test_athena_to_chiron_live_udp_handoff_and_simulation();
     test_sim_subchannels_and_usercmd_parity();
     test_chiron_64tick_delta_compression_and_combat_loop();
+    test_sha256_hmac_rsa2048_and_panama();
     std::printf("[PASS] All olympus::codec::v24919, olympus::athena, & olympus::chiron verification suites succeeded.\n");
     return 0;
 }

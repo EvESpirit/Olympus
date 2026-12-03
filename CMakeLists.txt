@@ -26,6 +26,8 @@ endif()
 # ------------------------------------------------------------------------------
 add_library(olympus_codec_v24919 STATIC
     src/codec/v24919/hmac_sha1_96.cpp
+    src/codec/v24919/sha256.cpp
+    src/codec/v24919/panama_cipher.cpp
     src/codec/v24919/bitstream.cpp
     src/codec/v24919/gcm_udp_header.cpp
     src/codec/v24919/jam_compact_codec.cpp
