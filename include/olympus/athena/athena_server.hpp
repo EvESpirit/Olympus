@@ -83,9 +83,11 @@ struct AthenaConfig {
     std::uint16_t client_jam_listener_port{13000}; // +0x8A2123 default client JAMListener port
     std::string   chiron_public_ip{"127.0.0.1"};
     std::uint16_t chiron_udp_port{26503};
-    std::uint32_t required_client_build{24919u};   // [0x1417B8768] checked in ClientOutLobbyConnect_0x5528
-    bool          auto_handoff_to_chiron{true};
-    std::uint64_t default_instance_id{0x0000000100000001ull};
+    std::uint32_t required_client_build{0u};       // Optional filter on 0x5528 +0x88 ([0x1417B8768], 0 at startup; 0 = accept any)
+    bool          enable_pre_jam_handshake{false}; // Enable HELLO PRO + Panama wrapper (+0x10E2050, port 3724)
+    std::uint8_t  pre_jam_pow_difficulty_bits{0};  // <= 160 bits (+0x10E2FA0)
+    bool          auto_handoff_to_chiron{false};
+    std::uint64_t default_instance_id{0x0800000000000165ull}; // Maps\Assault\Hanamura (+0xC7D725 passes +0x68 to SetWantedMapId)
     std::uint32_t default_session_token_28bit{0x01234567u};
     std::array<std::uint8_t, codec::v24919::HMAC_SHA1_KEY_SIZE> default_hmac_key{
         0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9,
@@ -111,6 +113,13 @@ enum class AthenaSessionState : std::uint8_t {
     LobbyConnected              = 3,
     InstanceHandedOff           = 4,
     Disconnected                = 5,
+};
+
+struct IssuedInstanceHandoff {
+    std::uint64_t                                             instance_id{0};
+    std::uint32_t                                             session_token_28bit{0};
+    std::array<std::uint8_t, codec::v24919::HMAC_SHA1_KEY_SIZE> hmac_key{};
+    std::uint64_t                                             map_id{0};
 };
 
 struct AthenaLobbyIdentity {
@@ -169,13 +178,17 @@ public:
     [[nodiscard]] bool queue_instance_handoff(
         std::uint64_t instance_id,
         std::uint32_t session_token_28bit,
-        std::span<const std::uint8_t, codec::v24919::HMAC_SHA1_KEY_SIZE> hmac_key);
+        std::span<const std::uint8_t, codec::v24919::HMAC_SHA1_KEY_SIZE> hmac_key,
+        std::uint64_t map_id = 0u);
 
     // Initiates a clean JAM disconnect (sends Base_0x0004)
     [[nodiscard]] bool queue_disconnect();
 
+    void drain_issued_handoffs(std::vector<IssuedInstanceHandoff>& out);
+
 private:
     [[nodiscard]] bool handle_decoded_frame(const codec::v24919::JAMTcpFrame& frame);
+    [[nodiscard]] bool handle_base_0x0001(const codec::v24919::JAMObject& msg);
     [[nodiscard]] bool handle_base_0x0002(const codec::v24919::JAMObject& msg);
     [[nodiscard]] bool handle_base_0x0003();
     [[nodiscard]] bool handle_lobby_connect_0x5528(const codec::v24919::JAMObject& msg);
@@ -187,12 +200,15 @@ private:
     AthenaSessionState                              state_;
     JAMConnectionId                                 local_conn_id_;
     JAMConnectionId                                 peer_conn_id_{};
-    std::vector<codec::v24919::JAMPoolSpec>         negotiated_pools_; // index i corresponds to wire pool_index = i + 1
+    std::uint8_t                                    base_pool_index_{0u};
+    std::vector<codec::v24919::JAMPoolSpec>         negotiated_pools_; // index i corresponds to wire pool_index = base_pool_index_ + 1 + i
     std::unordered_map<std::uint32_t, std::uint8_t> hash_to_pool_index_;
+    std::unordered_map<std::uint8_t, std::uint32_t> pool_index_to_hash_;
     codec::v24919::JAMTcpStreamAssembler            rx_assembler_;
     std::deque<std::vector<std::uint8_t>>           outbound_wire_packets_;
     std::optional<AthenaLobbyIdentity>              client_identity_{};
     std::vector<AthenaReceivedMessage>              received_messages_;
+    std::vector<IssuedInstanceHandoff>              issued_handoffs_;
 };
 
 // ------------------------------------------------------------------------------
@@ -233,6 +249,8 @@ public:
 
     [[nodiscard]] std::size_t active_session_count() const noexcept;
     [[nodiscard]] AthenaJamSession* session_at(std::size_t index) noexcept;
+    [[nodiscard]] bool is_session_encrypted(std::size_t index) const noexcept;
+    void drain_issued_handoffs(std::vector<IssuedInstanceHandoff>& out);
 
 private:
     struct SocketPeer;

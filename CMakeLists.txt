@@ -43,6 +43,7 @@ target_include_directories(olympus_codec_v24919 PUBLIC
 # 2. Plane 1 (Control Plane): olympus::athena
 # ------------------------------------------------------------------------------
 add_library(olympus_athena STATIC
+    src/athena/lobby_prejam.cpp
     src/athena/athena_server.cpp
 )
 target_include_directories(olympus_athena PUBLIC

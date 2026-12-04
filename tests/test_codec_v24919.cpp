@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -5,6 +6,7 @@
 #include <cstring>
 
 #include "olympus/athena/athena_server.hpp"
+#include "olympus/athena/lobby_prejam.hpp"
 #include "olympus/chiron/chiron_server.hpp"
 #include "olympus/codec/v24919/bitstream.hpp"
 #include "olympus/codec/v24919/gcm_udp_header.hpp"
@@ -297,22 +299,37 @@ static void test_athena_lobby_handshake_both_roles() {
     verify(lobby_pools.size() == 32u, "All 32 ClientInLobby*/ClientOutLobby* pools registered");
 
     // Find pool_index (1..32) of ClientOutLobbyConnect (0xD7D457DD), ClientInLobbyConnect (0x4E958DAF),
-    // and ClientInLobbyInstance (0x6E5D38B1)
-    std::uint8_t idx_out_connect = 0;
-    std::uint8_t idx_in_connect  = 0;
-    std::uint8_t idx_in_instance = 0;
+    // ClientInLobbyInstance (0x6E5D38B1), ClientInLobbyPlayerProgression (0xBD212AB1),
+    // ClientOutLobbyPlayerProgression (0xC345520E), and ClientOutLobbyCustomGame (0x0AF5E1B5)
+    std::uint8_t idx_out_connect  = 0;
+    std::uint8_t idx_in_connect   = 0;
+    std::uint8_t idx_in_instance  = 0;
+    std::uint8_t idx_in_prog      = 0;
+    std::uint8_t idx_out_prog     = 0;
+    std::uint8_t idx_out_custom   = 0;
+    std::uint8_t idx_in_party     = 0;
+    std::uint8_t idx_out_match    = 0;
     for (std::size_t i = 0; i < lobby_pools.size(); ++i) {
         if (lobby_pools[i].protocol_hash == 0xD7D457DDu) idx_out_connect = static_cast<std::uint8_t>(i + 1u);
         if (lobby_pools[i].protocol_hash == 0x4E958DAFu) idx_in_connect  = static_cast<std::uint8_t>(i + 1u);
         if (lobby_pools[i].protocol_hash == 0x6E5D38B1u) idx_in_instance = static_cast<std::uint8_t>(i + 1u);
+        if (lobby_pools[i].protocol_hash == 0xBD212AB1u) idx_in_prog     = static_cast<std::uint8_t>(i + 1u);
+        if (lobby_pools[i].protocol_hash == 0xC345520Eu) idx_out_prog    = static_cast<std::uint8_t>(i + 1u);
+        if (lobby_pools[i].protocol_hash == 0x0AF5E1B5u) idx_out_custom  = static_cast<std::uint8_t>(i + 1u);
+        if (lobby_pools[i].protocol_hash == 0xC988E4B3u) idx_in_party    = static_cast<std::uint8_t>(i + 1u);
+        if (lobby_pools[i].protocol_hash == 0xECB33337u) idx_out_match   = static_cast<std::uint8_t>(i + 1u);
     }
-    verify(idx_out_connect != 0u && idx_in_connect != 0u && idx_in_instance != 0u, "Lobby pool indices found");
+    verify(idx_out_connect != 0u && idx_in_connect != 0u && idx_in_instance != 0u &&
+           idx_in_prog != 0u && idx_out_prog != 0u && idx_out_custom != 0u &&
+           idx_in_party != 0u && idx_out_match != 0u,
+           "Lobby pool indices found");
 
     // --------------------------------------------------------------------------
     // Mode A: PassiveListener (Client connects to Athena TCP port -> Client sends Base_0x0002 first)
     // --------------------------------------------------------------------------
     {
         athena::AthenaConfig cfg{};
+        cfg.auto_handoff_to_chiron = true;
         athena::AthenaJamSession session(cfg, athena::AthenaSessionRole::PassiveListener);
         verify(session.state() == athena::AthenaSessionState::AwaitingPeerHello_0x0002, "Initial state");
 
@@ -368,22 +385,160 @@ static void test_athena_lobby_handshake_both_roles() {
                session.client_identity()->bgs_account_id == 0x1111222233334444ull,
                "Athena recorded Client BattleTag and BGS Account IDs");
 
-        // 5. Verify Athena queued 0x5014, 0x5015, 0x5016, and 0x5078!
-        verify(session.pending_outbound_packets() == 4u, "Athena queued 0x5014, 0x5015, 0x5016, and 0x5078");
+        // 5. Verify Athena queued 0x5014, 0x5015, 0x5017, 0x5018, 0x5EEC, 0x50DC, and 0x5078 (0x5016 is disconnect/exit and must NOT be sent)!
+        verify(session.pending_outbound_packets() == 7u,
+               "Athena queued 0x5014, 0x5015, 0x5017, 0x5018, 0x5EEC, 0x50DC, and 0x5078");
         std::vector<std::uint8_t> pkt;
         while (session.pop_outbound_wire_packet(pkt)) {
             client_rx.feed_bytes(pkt);
         }
 
-        JAMTcpFrame f_5014{}, f_5015{}, f_5016{}, f_5078{};
+        JAMTcpFrame f_5014{}, f_5015{}, f_5017{}, f_5018{}, f_5eec{}, f_50dc{}, f_5078{};
         verify(client_rx.pop_frame(f_5014, 0u) && f_5014.pool_index == idx_in_connect && f_5014.relative_opcode == 0u,
                "Client receives 0x5014");
         verify(client_rx.pop_frame(f_5015, 0u) && f_5015.pool_index == idx_in_connect && f_5015.relative_opcode == 1u,
                "Client receives 0x5015");
-        verify(client_rx.pop_frame(f_5016, 0u) && f_5016.pool_index == idx_in_connect && f_5016.relative_opcode == 2u,
-               "Client receives 0x5016");
+        verify(client_rx.pop_frame(f_5017, 0u) && f_5017.pool_index == idx_in_connect && f_5017.relative_opcode == 3u,
+               "Client receives 0x5017");
+        verify(client_rx.pop_frame(f_5018, 0u) && f_5018.pool_index == idx_in_connect && f_5018.relative_opcode == 4u,
+               "Client receives 0x5018");
+        verify(client_rx.pop_frame(f_5eec, 0u) && f_5eec.pool_index == idx_in_prog && f_5eec.relative_opcode == 0u,
+               "Client receives 0x5EEC (ClientInLobbyPlayerProgression)");
+        verify(client_rx.pop_frame(f_50dc, 0u) && f_50dc.pool_index == idx_in_party && f_50dc.relative_opcode == 0u,
+               "Client receives 0x50DC (ClientInLobbyParty)");
         verify(client_rx.pop_frame(f_5078, 0u) && f_5078.pool_index == idx_in_instance && f_5078.relative_opcode == 0u,
                "Client receives 0x5078 (ClientInLobbyInstance)");
+
+        const JAMMessageDesc* desc_50dc = find_jam_message_by_opcode(0x50DCu);
+        verify(desc_50dc != nullptr, "Find 0x50DC descriptor");
+        JAMCompactReader r50dc(f_50dc.compact_payload);
+        JAMObject decoded_50dc{};
+        verify(deserialize_jam_schema(r50dc, desc_50dc->fields, decoded_50dc) && r50dc.remaining() == 0u,
+               "Client deserializes Athena 0x50DC cleanly");
+        const auto* party_members = decoded_50dc.get_array(0x78u);
+        verify(party_members != nullptr && party_members->size() == 1u,
+               "0x50DC contains 1 solo party member");
+        const auto* member_obj = std::get_if<JAMObject>(&(*party_members)[0]);
+        verify(member_obj != nullptr &&
+               member_obj->get_bool(0x10u) == true &&
+               member_obj->get_uint(0x11u) == 6u &&
+               member_obj->get_struct(0x30u) != nullptr &&
+               member_obj->get_struct(0x30u)->get_uint(0x00u) == 0x1111222233334444ull &&
+               member_obj->get_struct(0x30u)->get_uint(0x08u) == 0x5555666677778888ull,
+               "0x50DC member is solo party leader (+0x10=true, +0x11=6) with matching player UUID");
+
+        const JAMMessageDesc* desc_5eec = find_jam_message_by_opcode(0x5EECu);
+        verify(desc_5eec != nullptr, "Find 0x5EEC descriptor");
+        JAMCompactReader r5eec(f_5eec.compact_payload);
+        JAMObject decoded_5eec{};
+        verify(deserialize_jam_schema(r5eec, desc_5eec->fields, decoded_5eec) && r5eec.remaining() == 0u,
+               "Client deserializes Athena 0x5EEC cleanly");
+        const JAMObject* prog_state = decoded_5eec.get_struct(0x68u);
+        const JAMObject* hero_prog  = decoded_5eec.get_struct(0x90u);
+        verify(prog_state != nullptr && prog_state->get_bool(0x00u) == true &&
+               prog_state->get_array(0x10u) != nullptr && prog_state->get_array(0x10u)->empty(),
+               "0x5EEC sets tutorial_dialog_dismissed=true (+0x148) with empty milestone list");
+        verify(hero_prog != nullptr && hero_prog->get_array(0x00u) != nullptr &&
+               hero_prog->get_array(0x00u)->empty(),
+               "0x5EEC sets empty hero progression list");
+    }
+
+    // --------------------------------------------------------------------------
+    // Mode C: Default Main-Menu-First Flow (auto_handoff_to_chiron=false)
+    // --------------------------------------------------------------------------
+    {
+        athena::AthenaConfig cfg{};
+        cfg.auto_handoff_to_chiron = false;
+        athena::AthenaJamSession session(cfg, athena::AthenaSessionRole::PassiveListener);
+
+        const auto client_id = athena::JAMConnectionId::make(
+            athena::JAMConnectionId::kResourceClient, 0x01u, 43u, 0x7F000001u, 13000u, 1235u);
+        verify(session.feed_incoming_bytes(build_client_wire_frame(
+                   0u, 0x0002u, athena::build_base_0x0002_hello(client_id, lobby_pools))),
+               "MainMenu: client Base_0x0002");
+        std::vector<std::uint8_t> pkt;
+        verify(session.pop_outbound_wire_packet(pkt), "MainMenu: pop Base_0x0002");
+        verify(session.feed_incoming_bytes(build_client_wire_frame(0u, 0x0003u, {})),
+               "MainMenu: client Base_0x0003");
+
+        JAMObject msg_5528{};
+        msg_5528.set_string(0x68, "Mei#24919");
+        JAMObject bgs_ids{};
+        bgs_ids.set_int(0x00, 1ll);
+        bgs_ids.set_int(0x08, 1ll);
+        msg_5528.set_struct(0x78, std::move(bgs_ids));
+        msg_5528.set_uint(0x88, 24919u);
+        verify(session.feed_incoming_bytes(build_client_wire_frame(idx_out_connect, 0x5528u, msg_5528)),
+               "MainMenu: Athena accepts 0x5528");
+        verify(session.state() == athena::AthenaSessionState::LobbyConnected,
+               "MainMenu: stays in LobbyConnected without immediate 0x5078");
+        verify(session.pending_outbound_packets() == 6u,
+               "MainMenu: queues 0x5014, 0x5015, 0x5017, 0x5018, 0x5EEC, 0x50DC");
+        while (session.pop_outbound_wire_packet(pkt)) {}
+
+        // ClientOutLobbyPlayerProgression_0x5E88 must be handled gracefully and sync 0x5EEC
+        verify(session.feed_incoming_bytes(build_client_wire_frame(idx_out_prog, 0x5E88u, {})),
+               "MainMenu: Athena handles ClientOutLobbyPlayerProgression_0x5E88");
+        verify(session.state() == athena::AthenaSessionState::LobbyConnected,
+               "MainMenu: stays LobbyConnected after 0x5E88");
+        verify(session.pending_outbound_packets() == 1u,
+               "MainMenu: queues 0x5EEC sync in response to 0x5E88");
+        JAMTcpStreamAssembler rx_ack;
+        verify(session.pop_outbound_wire_packet(pkt), "MainMenu: pop 0x5EEC ack");
+        rx_ack.feed_bytes(pkt);
+        JAMTcpFrame f_ack{};
+        verify(rx_ack.pop_frame(f_ack, 0u) && f_ack.pool_index == idx_in_prog && f_ack.relative_opcode == 0u,
+               "MainMenu: ack frame is 0x5EEC");
+
+        // Later manual CustomGame/Tutorial request (0x5DC1 +0x68=4) transitions to Chiron
+        JAMObject req_5dc1{};
+        req_5dc1.set_uint(0x68u, 4u);
+        verify(session.feed_incoming_bytes(build_client_wire_frame(idx_out_custom, 0x5DC1u, req_5dc1)),
+               "MainMenu: Athena handles manual 0x5DC1 (+0x68=4)");
+        verify(session.state() == athena::AthenaSessionState::InstanceHandedOff,
+               "MainMenu: transitions to InstanceHandedOff on explicit 0x5DC1");
+        std::vector<athena::IssuedInstanceHandoff> handoffs;
+        session.drain_issued_handoffs(handoffs);
+        verify(handoffs.size() == 1u && handoffs[0].map_id == 0x0800000000000661ULL,
+               "MainMenu: 0x5DC1 (+0x68=4) records Tutorial_Final map_id");
+    }
+
+    // --------------------------------------------------------------------------
+    // Mode D: Clicking PLAY on Main Menu (ClientOutLobbyMatchmaking_0x55F0 -> 0x5078)
+    // --------------------------------------------------------------------------
+    {
+        athena::AthenaConfig cfg{};
+        cfg.auto_handoff_to_chiron = false;
+        athena::AthenaJamSession session(cfg, athena::AthenaSessionRole::PassiveListener);
+
+        const auto client_id = athena::JAMConnectionId::make(
+            athena::JAMConnectionId::kResourceClient, 0x01u, 44u, 0x7F000001u, 13000u, 1236u);
+        verify(session.feed_incoming_bytes(build_client_wire_frame(
+                   0u, 0x0002u, athena::build_base_0x0002_hello(client_id, lobby_pools))),
+               "PlayBtn: client Base_0x0002");
+        std::vector<std::uint8_t> pkt;
+        verify(session.pop_outbound_wire_packet(pkt), "PlayBtn: pop Base_0x0002");
+        verify(session.feed_incoming_bytes(build_client_wire_frame(0u, 0x0003u, {})),
+               "PlayBtn: client Base_0x0003");
+
+        JAMObject msg_5528{};
+        msg_5528.set_string(0x68, "Soldier76#24919");
+        msg_5528.set_uint(0x88, 24919u);
+        verify(session.feed_incoming_bytes(build_client_wire_frame(idx_out_connect, 0x5528u, msg_5528)),
+               "PlayBtn: Athena accepts 0x5528");
+        while (session.pop_outbound_wire_packet(pkt)) {}
+
+        // Client clicks PLAY -> Node 1 (STU 0x4B33A20A -> +0xDA2200 -> +0xC87220) sends 0x55F0
+        JAMObject req_55f0{};
+        req_55f0.set_bool(0x78u, false);
+        verify(session.feed_incoming_bytes(build_client_wire_frame(idx_out_match, 0x55F0u, req_55f0)),
+               "PlayBtn: Athena handles ClientOutLobbyMatchmaking_0x55F0");
+        verify(session.state() == athena::AthenaSessionState::InstanceHandedOff,
+               "PlayBtn: transitions to InstanceHandedOff on 0x55F0");
+        std::vector<athena::IssuedInstanceHandoff> handoffs;
+        session.drain_issued_handoffs(handoffs);
+        verify(handoffs.size() == 1u && handoffs[0].map_id == 0ULL,
+               "PlayBtn: 0x55F0 issues Chiron handoff with default map_id");
     }
 
     // --------------------------------------------------------------------------
@@ -415,7 +570,8 @@ static void test_athena_lobby_handshake_both_roles() {
 
 static void test_athena_live_loopback_tcp_socket() {
     athena::AthenaConfig cfg{};
-    cfg.bind_address = "127.0.0.1";
+    cfg.bind_address           = "127.0.0.1";
+    cfg.auto_handoff_to_chiron = true;
     athena::AthenaServer server(cfg);
 
     // Bind on OS-assigned ephemeral loopback port (port 0)
@@ -475,11 +631,11 @@ static void test_athena_live_loopback_tcp_socket() {
     verify(sess != nullptr && sess->state() == athena::AthenaSessionState::InstanceHandedOff,
            "Loopback TCP session reached InstanceHandedOff");
 
-    // 3. Read all 5 wire frames sent by AthenaServer (Base_0x0002, 0x5014, 0x5015, 0x5016, 0x5078)
+    // 3. Read all 8 wire frames sent by AthenaServer (Base_0x0002, 0x5014, 0x5015, 0x5017, 0x5018, 0x5EEC, 0x50DC, 0x5078)
     JAMTcpStreamAssembler rx_assembler;
     std::vector<JAMTcpFrame> rx_frames;
     std::array<std::uint8_t, 4096> buf{};
-    while (rx_frames.size() < 5u) {
+    while (rx_frames.size() < 8u) {
         server.poll_once();
         const int n = ::recv(client_sock, reinterpret_cast<char*>(buf.data()), static_cast<int>(buf.size()), 0);
         verify(n > 0, "Receive AthenaServer TCP frames on client socket");
@@ -489,7 +645,7 @@ static void test_athena_live_loopback_tcp_socket() {
             rx_frames.push_back(std::move(f));
         }
     }
-    verify(rx_frames.size() == 5u, "Client received all 5 TCP JAM frames from AthenaServer over loopback socket");
+    verify(rx_frames.size() == 8u, "Client received all 8 TCP JAM frames from AthenaServer over loopback socket");
 
 #if defined(_WIN32)
     closesocket(client_sock);
@@ -1404,6 +1560,450 @@ static void test_sha256_hmac_rsa2048_and_panama() {
     verify(ct2 == plain, "Panama decryption across 1024B boundary recovers exact plaintext");
 }
 
+static void test_prejam_hellopro_and_athena_server_loopback() {
+    athena::AthenaConfig cfg{};
+    cfg.bind_address                = "127.0.0.1";
+    cfg.jam_lobby_port              = 0u; // ephemeral
+    cfg.chiron_public_ip            = "127.0.0.1";
+    cfg.chiron_udp_port             = 26503u;
+    cfg.enable_pre_jam_handshake    = true;
+    cfg.pre_jam_pow_difficulty_bits = 8u; // exercise real SHA-1 PoW verification
+    cfg.auto_handoff_to_chiron      = true;
+
+    athena::AthenaServer server(cfg);
+    verify(server.start_listening(0u), "PreJAM AthenaServer start_listening(0)");
+    const std::uint16_t srv_port = server.bound_port();
+    verify(srv_port != 0u, "PreJAM AthenaServer bound to valid ephemeral port");
+
+#if defined(_WIN32)
+    SOCKET sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    verify(sock != INVALID_SOCKET, "PreJAM test socket creation");
+#else
+    int sock = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    verify(sock >= 0, "PreJAM test socket creation");
+#endif
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(srv_port);
+    verify(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1, "PreJAM inet_pton");
+    verify(::connect(sock, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0, "PreJAM TCP connect");
+
+    auto send_all = [&](std::span<const std::uint8_t> data) {
+        std::size_t off = 0;
+        while (off < data.size()) {
+#if defined(_WIN32)
+            const int n = ::send(sock, reinterpret_cast<const char*>(data.data() + off),
+                                 static_cast<int>(data.size() - off), 0);
+#else
+            const ssize_t n = ::send(sock, data.data() + off, data.size() - off, 0);
+#endif
+            verify(n > 0, "PreJAM client TCP send");
+            off += static_cast<std::size_t>(n);
+        }
+    };
+    auto recv_exact = [&](std::size_t need, std::vector<std::uint8_t>& out) {
+        out.clear();
+        out.reserve(need);
+        std::array<std::uint8_t, 4096> tmp{};
+        for (int iter = 0; iter < 500 && out.size() < need; ++iter) {
+            server.poll_once();
+#if defined(_WIN32)
+            u_long avail = 0;
+            ::ioctlsocket(sock, FIONREAD, &avail);
+            if (avail == 0) {
+                ::Sleep(1);
+                continue;
+            }
+            const std::size_t want = (std::min)(need - out.size(), tmp.size());
+            const int n = ::recv(sock, reinterpret_cast<char*>(tmp.data()), static_cast<int>(want), 0);
+#else
+            const std::size_t want = (std::min)(need - out.size(), tmp.size());
+            const ssize_t n = ::recv(sock, tmp.data(), want, MSG_DONTWAIT);
+            if (n < 0) continue;
+#endif
+            if (n > 0) {
+                out.insert(out.end(), tmp.data(), tmp.data() + n);
+            }
+        }
+        verify(out.size() == need, "PreJAM recv_exact received full byte count");
+    };
+
+    // 1. Stage 0: "HELLO PRO CLIENT\0" <-> "HELLO PRO SERVER\0"
+    const std::array<std::uint8_t, 17> cli_hello{
+        'H','E','L','L','O',' ','P','R','O',' ','C','L','I','E','N','T','\0'
+    };
+    send_all(cli_hello);
+
+    std::vector<std::uint8_t> srv_hello;
+    recv_exact(17u, srv_hello);
+    const std::vector<std::uint8_t> exp_srv_hello{
+        'H','E','L','L','O',' ','P','R','O',' ','S','E','R','V','E','R','\0'
+    };
+    verify(srv_hello == exp_srv_hello, "PreJAM Stage 0 HELLO PRO SERVER\0 matched");
+
+    // 2. Stage 1 Client -> Server: u64 cid + 32B client_nonce
+    std::array<std::uint8_t, 32> client_nonce{};
+    for (std::size_t i = 0; i < 32u; ++i) client_nonce[i] = static_cast<std::uint8_t>(0x30u + i);
+    std::vector<std::uint8_t> stage1_req(40u, 0u);
+    const std::uint64_t cid = 0x1122334455667788ULL;
+    for (int i = 0; i < 8; ++i) stage1_req[i] = static_cast<std::uint8_t>((cid >> (i * 8)) & 0xFFu);
+    std::memcpy(stage1_req.data() + 8u, client_nonce.data(), 32u);
+    send_all(stage1_req);
+
+    // Recv 65B Stage 1 challenge: 32B pow_target + 1B diff + 32B server_nonce
+    std::vector<std::uint8_t> stage1_resp;
+    recv_exact(65u, stage1_resp);
+    verify(stage1_resp[32] == 8u, "PreJAM Stage 1 PoW difficulty is 8 bits");
+    std::array<std::uint8_t, 32> server_nonce{};
+    std::memcpy(server_nonce.data(), stage1_resp.data() + 33u, 32u);
+
+    // Solve SHA-1 PoW (trailing 8 zero bits in SHA-1(pow_target || u64_le counter))
+    std::array<std::uint8_t, 40> pow_input{};
+    std::memcpy(pow_input.data(), stage1_resp.data(), 32u);
+    std::uint64_t pow_counter = 1ULL;
+    std::array<std::uint8_t, 20> sha1_out{};
+    while (true) {
+        for (int b = 0; b < 8; ++b) {
+            pow_input[32u + b] = static_cast<std::uint8_t>((pow_counter >> (b * 8)) & 0xFFu);
+        }
+        compute_sha1(pow_input, sha1_out);
+        if (sha1_out[0] == 0u) { // byte[0] == 0 -> >= 8 LSB zero bits (+0x10E3074)
+            break;
+        }
+        ++pow_counter;
+        verify(pow_counter < 100000ULL, "PreJAM PoW solved within bound");
+    }
+
+    // Derive Stage 1 HMAC & Panama keys (k0..k3 = zeros in --lobbyServer mode)
+    const std::array<std::uint8_t, 64> zero_key{};
+    std::array<std::uint8_t, 64> nonces_c_s{};
+    std::array<std::uint8_t, 64> nonces_s_c{};
+    std::memcpy(nonces_c_s.data(), client_nonce.data(), 32u);
+    std::memcpy(nonces_c_s.data() + 32u, server_nonce.data(), 32u);
+    std::memcpy(nonces_s_c.data(), server_nonce.data(), 32u);
+    std::memcpy(nonces_s_c.data() + 32u, client_nonce.data(), 32u);
+
+    std::array<std::uint8_t, 32> client_hmac{}, exp_server_hmac{}, s2c_key{}, c2s_key{};
+    compute_hmac_sha256(zero_key, nonces_c_s, client_hmac);
+    compute_hmac_sha256(zero_key, nonces_s_c, exp_server_hmac);
+    compute_hmac_sha256(zero_key, nonces_c_s, s2c_key);
+    compute_hmac_sha256(zero_key, nonces_s_c, c2s_key);
+
+    PanamaCipher cli_s2c, cli_c2s;
+    cli_s2c.init(s2c_key, nullptr);
+    cli_c2s.init(c2s_key, nullptr);
+
+    // Send 40B Stage 2: u64 pow_counter + 32B client_hmac
+    std::vector<std::uint8_t> stage2_req(40u, 0u);
+    for (int b = 0; b < 8; ++b) stage2_req[b] = static_cast<std::uint8_t>((pow_counter >> (b * 8)) & 0xFFu);
+    std::memcpy(stage2_req.data() + 8u, client_hmac.data(), 32u);
+    send_all(stage2_req);
+
+    // Recv 32B unencrypted server_hmac + 292B Panama(s2c)-encrypted Stage 4
+    std::vector<std::uint8_t> srv_hmac_and_stage4;
+    recv_exact(32u + 292u, srv_hmac_and_stage4);
+    verify(std::memcmp(srv_hmac_and_stage4.data(), exp_server_hmac.data(), 32u) == 0,
+           "PreJAM Stage 2 server_hmac matched");
+    verify(server.is_session_encrypted(0u), "AthenaServer reports Panama stream active after Stage 2");
+
+    std::vector<std::uint8_t> stage4_plain(srv_hmac_and_stage4.begin() + 32, srv_hmac_and_stage4.end());
+    cli_s2c.crypt_inplace(stage4_plain);
+
+    // Client verifies RSA-2048 signature (+0x1359B10) and .rdata 0x1414DCB80 HMAC (+0x112A400)
+    std::array<std::uint8_t, 256> rsa_sig{}, rsa_msg{};
+    std::memcpy(rsa_sig.data(), stage4_plain.data(), 256u);
+    const auto& kp = dev_lobby_rsa_keypair();
+    verify(rsa2048_modexp_le(rsa_sig, kp.public_exp_le, kp.modulus_le, rsa_msg), "Client RSA-2048 modexp");
+
+    std::array<std::uint8_t, 0xE0u> stage4_hmac_in{};
+    std::memcpy(stage4_hmac_in.data(), rsa_msg.data(), 0xB0u);
+    std::memcpy(stage4_hmac_in.data() + 0xB0u, rsa_msg.data() + 0xD0u, 0x30u);
+    std::array<std::uint8_t, 32> stage4_hmac_chk{};
+    compute_hmac_sha256(athena::LobbyPreJamSession::stage4_hmac_key(), stage4_hmac_in, stage4_hmac_chk);
+    verify(std::memcmp(stage4_hmac_chk.data(), rsa_msg.data() + 0xB0u, 32u) == 0,
+           "PreJAM Stage 4 HMAC-SHA256 (.rdata 0x1414DCB80) matched");
+    verify(rsa_msg[0] == 0x01u && rsa_msg[1] == 127u && rsa_msg[2] == 0u && rsa_msg[3] == 0u && rsa_msg[4] == 1u,
+           "PreJAM Stage 4 verified advertised IPv4 127.0.0.1");
+    const std::uint16_t dec_port =
+        static_cast<std::uint16_t>(rsa_msg[5]) | (static_cast<std::uint16_t>(rsa_msg[6]) << 8u);
+    verify(dec_port == srv_port, "PreJAM Stage 4 verified advertised TCP port");
+
+    auto read_le64 = [](const std::uint8_t* p) {
+        std::uint64_t v = 0u;
+        for (int b = 0; b < 8; ++b) {
+            v |= (static_cast<std::uint64_t>(p[b]) << (b * 8));
+        }
+        return v;
+    };
+    verify(stage4_plain.size() >= 0x120u, "PreJAM Stage 4 length covers 32B JAMConnectionId trailer");
+    const std::uint64_t s4_client_w0 = read_le64(stage4_plain.data() + 0x100u);
+    const std::uint64_t s4_server_w0 = read_le64(stage4_plain.data() + 0x110u);
+    verify(s4_client_w0 != 0u && ((s4_client_w0 >> 40u) & 0xFFFFu) == athena::JAMConnectionId::kResourceClient,
+           "PreJAM Stage 4 trailer[0x100..0x10F] carries Client JAMConnectionId ([conn+0x30])");
+    verify(((s4_server_w0 >> 40u) & 0xFFFFu) == athena::JAMConnectionId::kResourceLobby,
+           "PreJAM Stage 4 trailer[0x110..0x11F] carries Lobby (0x0D) JAMConnectionId ([conn+0x20])");
+
+    // 3. Encrypted Base_0x0002 -> Base_0x0003 -> 0x5528 -> 0x5014/15/16 -> 0x5078 over the same TCP socket!
+    const auto lobby_pools = athena::get_lobby_jam_pools();
+    auto send_enc_jam = [&](std::uint32_t opcode, const JAMObject& obj) {
+        const auto* desc = find_jam_message_by_opcode(opcode);
+        verify(desc != nullptr, "Find JAM opcode desc");
+        const auto* pool = find_jam_pool_by_hash(desc->protocol_hash);
+        verify(pool != nullptr, "Find JAM pool");
+        std::uint8_t pool_index = 0u;
+        if (pool->protocol_hash != 0x11D82194u) {
+            for (std::size_t i = 0; i < lobby_pools.size(); ++i) {
+                if (lobby_pools[i].protocol_hash == pool->protocol_hash) {
+                    pool_index = static_cast<std::uint8_t>(i + 1u);
+                    break;
+                }
+            }
+            verify(pool_index != 0u, "Lobby pool index found");
+        }
+        JAMCompactWriter w;
+        verify(serialize_jam_schema(w, desc->fields, obj), "Serialize client JAM");
+        JAMTcpFrame frame{};
+        frame.pool_index      = pool_index;
+        frame.relative_opcode = static_cast<std::uint8_t>(opcode - pool->start_opcode);
+        frame.compact_payload = w.take_bytes();
+        auto wire = encode_jam_tcp_wire_packet(frame, 0u);
+        cli_c2s.crypt_inplace(wire);
+        send_all(wire);
+    };
+
+    const auto cli_conn = athena::JAMConnectionId::make(0x70u, 1u, 1u, 0x7F000001u, 13000u, 1u);
+    send_enc_jam(0x0002u, athena::build_base_0x0002_hello(cli_conn, lobby_pools));
+
+    // Read encrypted responses using JAMTcpStreamAssembler after cli_s2c decryption
+    JAMTcpStreamAssembler cli_rx;
+    std::array<std::uint8_t, 4096> rx_tmp{};
+    std::vector<JAMTcpFrame> rx_frames;
+    auto pump_dec_frames = [&]() {
+        server.poll_once();
+#if defined(_WIN32)
+        u_long avail = 0;
+        ::ioctlsocket(sock, FIONREAD, &avail);
+        if (avail > 0) {
+            const int n = ::recv(sock, reinterpret_cast<char*>(rx_tmp.data()), static_cast<int>(rx_tmp.size()), 0);
+#else
+        {
+            const ssize_t n = ::recv(sock, rx_tmp.data(), rx_tmp.size(), MSG_DONTWAIT);
+#endif
+            if (n > 0) {
+                std::span<std::uint8_t> s(rx_tmp.data(), static_cast<std::size_t>(n));
+                cli_s2c.crypt_inplace(s);
+                cli_rx.feed_bytes(s);
+                JAMTcpFrame f{};
+                while (cli_rx.pop_frame(f, 0u)) {
+                    rx_frames.push_back(std::move(f));
+                }
+            }
+        }
+    };
+
+    for (int i = 0; i < 200 && rx_frames.empty(); ++i) {
+        pump_dec_frames();
+#if defined(_WIN32)
+        ::Sleep(1);
+#endif
+    }
+    verify(!rx_frames.empty() && rx_frames[0].pool_index == 0u && rx_frames[0].relative_opcode == 1u,
+           "Received Panama-encrypted Base_0x0002 Hello from Athena");
+    rx_frames.clear();
+
+    send_enc_jam(0x0003u, {});
+    for (int i = 0; i < 50 && server.session_at(0)->state() != athena::AthenaSessionState::AwaitingLobbyConnect_0x5528; ++i) {
+        server.poll_once();
+#if defined(_WIN32)
+        ::Sleep(1);
+#endif
+    }
+    verify(server.session_at(0)->state() == athena::AthenaSessionState::AwaitingLobbyConnect_0x5528,
+           "Athena entered AwaitingLobbyConnect_0x5528 after Panama-encrypted Base_0x0003");
+
+    JAMObject req_5528{};
+    req_5528.set_string(0x68, "Tracer#24919");
+    JAMObject bgs_ids{};
+    bgs_ids.set_int(0x00, 0x2002ll);
+    bgs_ids.set_int(0x08, 0x1001ll);
+    req_5528.set_struct(0x78, std::move(bgs_ids));
+    req_5528.set_uint(0x88, 24919u);
+    send_enc_jam(0x5528u, req_5528);
+
+    for (int i = 0; i < 300 && rx_frames.size() < 7u; ++i) {
+        pump_dec_frames();
+#if defined(_WIN32)
+        ::Sleep(1);
+#endif
+    }
+    verify(rx_frames.size() == 7u, "Received Panama-encrypted 0x5014, 0x5015, 0x5017, 0x5018, 0x5EEC, 0x50DC, and 0x5078");
+
+    std::vector<athena::IssuedInstanceHandoff> handoffs;
+    server.drain_issued_handoffs(handoffs);
+    verify(handoffs.size() == 1u &&
+           handoffs[0].session_token_28bit == cfg.default_session_token_28bit,
+           "AthenaServer recorded and drained 0x5078 handoff");
+
+#if defined(_WIN32)
+    closesocket(sock);
+#else
+    close(sock);
+#endif
+    server.stop();
+}
+
+void test_athena_base_0x0001_pool_index_1_live_handshake() {
+    athena::AthenaConfig cfg{};
+    cfg.required_client_build   = 24919u;
+    cfg.auto_handoff_to_chiron = true;
+    athena::AthenaJamSession session(cfg, athena::AthenaSessionRole::PassiveListener);
+
+    // Exact decrypted C->S frame observed from live GameClientApp.exe (+0xC65A16 -> +0xF298B6):
+    // 3B BE length = 10, byte0 = pool_index 0x01, byte1 = rel_op 0x00 (Base_0x0001),
+    // u32 count = 1, u32 hash = 0x11D82194 (Base).
+    const std::vector<std::uint8_t> live_client_base_0001{
+        0x00u, 0x00u, 0x0Au,
+        0x01u, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u, 0x94u, 0x21u, 0xD8u, 0x11u
+    };
+    verify(session.feed_incoming_bytes(live_client_base_0001),
+           "Athena processes live Base_0x0001 with pool_index=1");
+    verify(session.state() == athena::AthenaSessionState::AwaitingLobbyConnect_0x5528,
+           "Athena enters AwaitingLobbyConnect_0x5528 directly after Base_0x0001");
+
+    std::vector<std::uint8_t> reply_wire;
+    verify(session.pop_outbound_wire_packet(reply_wire), "Athena queued Base_0x0003 reply");
+    const std::vector<std::uint8_t> expected_0003{ 0x00u, 0x00u, 0x02u, 0x01u, 0x02u };
+    verify(reply_wire == expected_0003, "Base_0x0003 reply mirrors pool_index=1 and rel_op=2");
+
+    // Multi-pool Base_0x0001 where client advertises Base at slot 4 and ClientOutLobbyConnect at slot 5
+    // (alongside ClientOutLobbyChat, ClientInLobbyConnect, ClientInLobbyInstance):
+    athena::AthenaJamSession session_multi(cfg, athena::AthenaSessionRole::PassiveListener);
+    const std::vector<std::uint8_t> multi_base_0001{
+        0x00u, 0x00u, 0x1Au,
+        0x04u, 0x00u,
+        0x05u, 0x00u, 0x00u, 0x00u,
+        0x02u, 0x77u, 0x75u, 0x11u, // [1] 0x11757702 ClientOutLobbyChat
+        0xAFu, 0x8Du, 0x95u, 0x4Eu, // [2] 0x4E958DAF ClientInLobbyConnect
+        0xB1u, 0x38u, 0x5Du, 0x6Eu, // [3] 0x6E5D38B1 ClientInLobbyInstance
+        0x94u, 0x21u, 0xD8u, 0x11u, // [4] 0x11D82194 Base
+        0xDDu, 0x57u, 0xD4u, 0xD7u  // [5] 0xD7D457DD ClientOutLobbyConnect
+    };
+    verify(session_multi.feed_incoming_bytes(multi_base_0001),
+           "Athena processes multi-pool Base_0x0001 with Base at pool_index=4");
+    verify(session_multi.state() == athena::AthenaSessionState::AwaitingLobbyConnect_0x5528,
+           "Athena enters AwaitingLobbyConnect_0x5528 after multi-pool Base_0x0001");
+    std::vector<std::uint8_t> multi_reply_0003;
+    verify(session_multi.pop_outbound_wire_packet(multi_reply_0003), "Athena queued multi-pool Base_0x0003");
+    const std::vector<std::uint8_t> expected_multi_0003{ 0x00u, 0x00u, 0x02u, 0x04u, 0x02u };
+    verify(multi_reply_0003 == expected_multi_0003, "Base_0x0003 mirrors adopted base_pool_index=4");
+
+    const auto* desc_5528 = find_jam_message_by_opcode(0x5528u);
+    verify(desc_5528 != nullptr, "Find 0x5528 descriptor");
+    JAMObject req_5528{};
+    req_5528.set_string(0x68, "Rose#24919");
+    JAMObject bgs_ids{};
+    bgs_ids.set_int(0x00, 0x2002ll);
+    bgs_ids.set_int(0x08, 0x1001ll);
+    req_5528.set_struct(0x78, std::move(bgs_ids));
+    req_5528.set_uint(0x88, 24919u);
+    JAMCompactWriter w5528;
+    verify(serialize_jam_schema(w5528, desc_5528->fields, req_5528), "Serialize 0x5528");
+    JAMTcpFrame frame_5528{};
+    frame_5528.pool_index      = 5u;
+    frame_5528.relative_opcode = 0u;
+    frame_5528.compact_payload = w5528.take_bytes();
+    verify(session_multi.feed_incoming_bytes(encode_jam_tcp_wire_packet(frame_5528, 0u)),
+           "Athena decodes ClientOutLobbyConnect_0x5528 on negotiated client pool_index=5");
+    verify(session_multi.state() == athena::AthenaSessionState::InstanceHandedOff,
+           "Athena reaches InstanceHandedOff after multi-pool 0x5528");
+
+    std::size_t out_count = 0u;
+    while (session_multi.pop_outbound_wire_packet(reply_wire)) {
+        ++out_count;
+    }
+    verify(out_count == 5u, "Athena queues 0x5014/0x5015/0x5017/0x5018/0x5078 after multi-pool 0x5528");
+
+    // Live GameClientApp.exe 0x5528 parity with default AthenaConfig{}:
+    // Tag="", acct=(0,0), +0x88 ([0x1417B8768])=0, +0x90.0x10="Overwatch/0.8.0.0 Beta"
+    athena::AthenaJamSession session_live5528(athena::AthenaConfig{}, athena::AthenaSessionRole::PassiveListener);
+    verify(session_live5528.feed_incoming_bytes(multi_base_0001), "Base_0x0001 for default AthenaConfig");
+    verify(session_live5528.pop_outbound_wire_packet(reply_wire), "Pop Base_0x0003 for default AthenaConfig");
+    JAMObject live_5528{};
+    live_5528.set_string(0x68, "");
+    JAMObject live_acct{};
+    live_acct.set_int(0x00, 0ll);
+    live_acct.set_int(0x08, 0ll);
+    live_5528.set_struct(0x78, std::move(live_acct));
+    live_5528.set_uint(0x88, 0u);
+    JAMObject live_plat{};
+    live_plat.set_string(0x10, "Overwatch/0.8.0.0 Beta (24919)");
+    live_5528.set_struct(0x90, std::move(live_plat));
+    JAMCompactWriter wlive;
+    verify(serialize_jam_schema(wlive, desc_5528->fields, live_5528), "Serialize live 0x5528");
+    JAMTcpFrame frame_live{};
+    frame_live.pool_index      = 5u;
+    frame_live.relative_opcode = 0u;
+    frame_live.compact_payload = wlive.take_bytes();
+    verify(session_live5528.feed_incoming_bytes(encode_jam_tcp_wire_packet(frame_live, 0u)),
+           "Default AthenaConfig accepts live 0x5528 with +0x88=0 and empty Tag");
+    verify(session_live5528.state() == athena::AthenaSessionState::LobbyConnected,
+           "Default AthenaConfig lands in LobbyConnected (Main Menu) without immediate 0x5078 handoff");
+    std::size_t live_out_count = 0u;
+    while (session_live5528.pop_outbound_wire_packet(reply_wire)) {
+        ++live_out_count;
+    }
+    verify(live_out_count == 4u, "Athena queues 0x5014/0x5015/0x5017/0x5018 on default Main Menu login");
+}
+
+void test_athena_base_0x0004_keepalive_preserves_lobby_connected() {
+    athena::AthenaJamSession session(athena::AthenaConfig{}, athena::AthenaSessionRole::PassiveListener);
+    const std::vector<std::uint8_t> multi_base_0001{
+        0x00u, 0x00u, 0x1Au,
+        0x04u, 0x00u,
+        0x05u, 0x00u, 0x00u, 0x00u,
+        0x02u, 0x77u, 0x75u, 0x11u, // [1] 0x11757702 ClientOutLobbyChat
+        0xAFu, 0x8Du, 0x95u, 0x4Eu, // [2] 0x4E958DAF ClientInLobbyConnect
+        0xB1u, 0x38u, 0x5Du, 0x6Eu, // [3] 0x6E5D38B1 ClientInLobbyInstance
+        0x94u, 0x21u, 0xD8u, 0x11u, // [4] 0x11D82194 Base
+        0xDDu, 0x57u, 0xD4u, 0xD7u  // [5] 0xD7D457DD ClientOutLobbyConnect
+    };
+    verify(session.feed_incoming_bytes(multi_base_0001), "Base_0x0001 for keepalive test");
+    std::vector<std::uint8_t> wire;
+    verify(session.pop_outbound_wire_packet(wire), "Pop Base_0x0003 for keepalive test");
+
+    const auto* desc_5528 = find_jam_message_by_opcode(0x5528u);
+    verify(desc_5528 != nullptr, "Find 0x5528 descriptor for keepalive test");
+    JAMObject req_5528{};
+    req_5528.set_string(0x68, "");
+    JAMObject acct{};
+    acct.set_int(0x00, 0ll);
+    acct.set_int(0x08, 0ll);
+    req_5528.set_struct(0x78, std::move(acct));
+    req_5528.set_uint(0x88, 0u);
+    JAMCompactWriter w5528;
+    verify(serialize_jam_schema(w5528, desc_5528->fields, req_5528), "Serialize 0x5528 for keepalive test");
+    JAMTcpFrame f5528{};
+    f5528.pool_index      = 5u;
+    f5528.relative_opcode = 0u;
+    f5528.compact_payload = w5528.take_bytes();
+    verify(session.feed_incoming_bytes(encode_jam_tcp_wire_packet(f5528, 0u)), "Feed 0x5528 for keepalive test");
+    verify(session.state() == athena::AthenaSessionState::LobbyConnected,
+           "Session enters LobbyConnected prior to Base_0x0004 keepalives");
+    while (session.pop_outbound_wire_packet(wire)) {
+    }
+
+    // Real client sends Base_0x0004 (pool=base_pool_index, rel_op=3, 0B payload) every 10s when idle.
+    const std::vector<std::uint8_t> keepalive_0004{ 0x00u, 0x00u, 0x02u, 0x04u, 0x03u };
+    for (int i = 0; i < 3; ++i) {
+        verify(session.feed_incoming_bytes(keepalive_0004),
+               "Athena keeps accepting sequential Base_0x0004 keepalive frames");
+        verify(session.state() == athena::AthenaSessionState::LobbyConnected,
+               "Base_0x0004 keepalive leaves session in LobbyConnected");
+        verify(!session.pop_outbound_wire_packet(wire),
+               "Base_0x0004 keepalive does not enqueue unsolicited packets");
+    }
+}
+
 int main() {
     test_gcm_header_and_hmac();
     test_jam_bit_packed_bools_and_0x5078_parity();
@@ -1418,6 +2018,9 @@ int main() {
     test_sim_subchannels_and_usercmd_parity();
     test_chiron_64tick_delta_compression_and_combat_loop();
     test_sha256_hmac_rsa2048_and_panama();
+    test_prejam_hellopro_and_athena_server_loopback();
+    test_athena_base_0x0001_pool_index_1_live_handshake();
+    test_athena_base_0x0004_keepalive_preserves_lobby_connected();
     std::printf("[PASS] All olympus::codec::v24919, olympus::athena, & olympus::chiron verification suites succeeded.\n");
     return 0;
 }
