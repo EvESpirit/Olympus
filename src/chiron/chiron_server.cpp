@@ -1,7 +1,9 @@
 #include "olympus/chiron/chiron_server.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 #if defined(_WIN32)
@@ -671,6 +673,10 @@ bool ChironGcmSession::queue_map_bootstrap(std::uint64_t map_resource_id) {
     // 2. ClientInInstance_0x4F4D (+0xC71219: +0x80 = GameEntityAdmin+0x220)
     JAMObject msg_4f4d{};
     msg_4f4d.set_uint(0x68u, 1u);
+    JAMObject sub_70{};
+    sub_70.set_uint(0x00u, 1ull);
+    sub_70.set_uint(0x08u, 1ull);
+    msg_4f4d.set_struct(0x70u, std::move(sub_70));
     JAMObject sub_80{};
     sub_80.set_uint(0x00u, 1u);
     msg_4f4d.set_struct(0x80u, std::move(sub_80));
@@ -680,15 +686,18 @@ bool ChironGcmSession::queue_map_bootstrap(std::uint64_t map_resource_id) {
         return false;
     }
 
-    // 3. ClientInInstance_0x4F50 (+0xC71273: +0x68 = 1.0f interp scale as 0x3F800000)
-    JAMObject msg_4f50{};
-    msg_4f50.set_uint(0x68u, 0x3F800000u);
-    msg_4f50.set_array(0x70u, {});
+    // 3. ClientInInstance_0x4F51 (+0xC71273: +0x68 Float32LE = 1.0f TickScale -> [0x1417B7FE4])
+    JAMObject msg_4f51{};
+    msg_4f51.set_float(0x68u, 1.0);
     if (!jam_subchannel0_.queue_outbound_message(
-            SimOpcodes::kClientInInstance_TickScale_0x4F50, msg_4f50, true)) {
+            SimOpcodes::kClientInInstance_TickScale_0x4F51, msg_4f51, true)) {
         return false;
     }
 
+    std::fprintf(stderr,
+                 "[Chiron] Queued bootstrap: 0x4F4C(map=0x%016llX) 0x4F4D(ent=1) 0x4F51(TickScale=1.0)\n",
+                 static_cast<unsigned long long>(map_resource_id));
+    std::fflush(stderr);
     map_bootstrap_queued_ = true;
     return true;
 }
@@ -709,11 +718,22 @@ bool ChironGcmSession::unpack_client_simulation_payload(
     BitStreamReader reader(payload_bytes);
     std::vector<JAMUdpQueuedMessage> ready_msgs;
     if (!jam_subchannel0_.read_inbound_datagram(reader, ready_msgs)) {
+        std::fprintf(stderr,
+                     "[Chiron] SubCh0 read_inbound_datagram failed (token=0x%07X payload=%zuB)\n",
+                     session_token_28bit_,
+                     payload_bytes.size());
+        std::fflush(stderr);
         return false;
     }
 
     for (const auto& qmsg : ready_msgs) {
         const std::uint32_t opcode = qmsg.full_opcode();
+        std::fprintf(stderr,
+                     "[Chiron] RX sim JAM token=0x%07X opcode=0x%04X payload=%zuB\n",
+                     session_token_28bit_,
+                     opcode,
+                     qmsg.compact_payload.size());
+        std::fflush(stderr);
         const JAMMessageDesc* desc = find_jam_message_by_opcode(opcode);
         if (!desc) continue;
 
@@ -722,6 +742,43 @@ bool ChironGcmSession::unpack_client_simulation_payload(
         if (deserialize_jam_schema(jam_reader, desc->fields, decoded)) {
             if (opcode == SimOpcodes::kClientOutInstance_MapReady_0x5460) {
                 client_map_ready_ = true;
+                std::fprintf(stderr, "[Chiron] RX SubCh0 0x5460 (MapReady)\n");
+                std::fflush(stderr);
+            } else if (opcode == SimOpcodes::kClientOutInstance_0x5461) {
+                client_map_ready_ = true;
+                std::fprintf(stderr,
+                             "[Chiron] RX SubCh0 0x5461 (WorldLoaded, payload=%zuB flag84=%llu)\n",
+                             qmsg.compact_payload.size(),
+                             static_cast<unsigned long long>(decoded.get_uint(0x84u, 0u)));
+                std::fflush(stderr);
+            } else if (opcode == SimOpcodes::kClientOutInstance_0x5462) {
+                client_map_ready_ = true;
+                std::fprintf(stderr,
+                             "[Chiron] RX SubCh0 0x5462 (WorldReplicating, payload=%zuB)\n",
+                             qmsg.compact_payload.size());
+                std::fflush(stderr);
+            } else if (opcode == SimOpcodes::kClientOutInstance_ClockSync_0x5468) {
+                const std::uint64_t token = decoded.get_uint(0x68u, 0u);
+                const auto* in_ts = decoded.get_array(0x70u);
+                const std::uint64_t now_us = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count());
+                std::vector<JAMScalarValue> reply_ts;
+                if (in_ts) {
+                    reply_ts.reserve(std::max<std::size_t>(4u, in_ts->size() + 1u));
+                    for (const auto& v : *in_ts) {
+                        reply_ts.push_back(v);
+                    }
+                }
+                reply_ts.push_back(JAMScalarValue{now_us});
+                while (reply_ts.size() < 4u) {
+                    reply_ts.push_back(JAMScalarValue{now_us});
+                }
+                JAMObject msg_4f50{};
+                msg_4f50.set_uint(0x68u, token);
+                msg_4f50.set_array(0x70u, std::move(reply_ts));
+                (void)jam_subchannel0_.queue_outbound_message(
+                    SimOpcodes::kClientInInstance_ClockSync_0x4F50, msg_4f50, true);
             } else if (opcode == SimOpcodes::kClientOutInstance_HeroSelect_0x546A) {
                 selected_hero_id_ = decoded.get_uint(0x70u, 0u);
             } else if (opcode == SimOpcodes::kClientOutPvP_SelectHero_0x571C) {
@@ -738,8 +795,16 @@ bool ChironGcmSession::unpack_client_simulation_payload(
 
     // Sub-Channel 3: Client UserCmd Batch (+0xC72DC0 -> Sys36 vt[+0x28] +0xC25260 -> +0x100F1C0)
     if (reader.remaining_bits() >= 1u) {
+        const std::size_t pre_sub3_bit = reader.bit_offset();
         SimUserCmdBatch batch{};
         if (!read_subchannel3_usercmd_batch(reader, batch)) {
+            std::fprintf(stderr,
+                         "[Chiron] SubCh3 read_subchannel3_usercmd_batch failed (token=0x%07X bit_off=%zu/%zu payload=%zuB)\n",
+                         session_token_28bit_,
+                         pre_sub3_bit,
+                         payload_bytes.size() * 8u,
+                         payload_bytes.size());
+            std::fflush(stderr);
             return false;
         }
         if (batch.has_payload) {
@@ -777,13 +842,30 @@ bool ChironGcmSession::on_datagram_received(
     update_receive_window(hdr.seq_num);
 
     // 2. Process remote ACKs against in-flight packets (+0xE54A20)
+    const std::size_t in_flight_before = in_flight_records_.size();
     if ((hdr.control_flags & GCMControlFlags::ACK) != 0u) {
         process_remote_ack_window(hdr.ack_num, hdr.window_state);
+    }
+    if (in_flight_records_.size() != in_flight_before) {
+        std::fprintf(stderr,
+                     "[Chiron] ACK window retired %zu record(s) (token=0x%07X remote_ack=%u win=0x%llX remaining=%zu)\n",
+                     in_flight_before - in_flight_records_.size(),
+                     session_token_28bit_,
+                     hdr.ack_num,
+                     static_cast<unsigned long long>(hdr.window_state),
+                     in_flight_records_.size());
+        std::fflush(stderr);
     }
 
     // 3. Drive 3-way GCM connection state machine (+0xE54470)
     if ((hdr.control_flags & GCMControlFlags::FIN) != 0u) {
         state_ = GCMSessionState::Closed;
+        std::fprintf(stderr,
+                     "[Chiron] RX FIN token=0x%07X seq=%u ack=%u -> Closed\n",
+                     session_token_28bit_,
+                     hdr.seq_num,
+                     hdr.ack_num);
+        std::fflush(stderr);
         return true;
     }
 
@@ -799,9 +881,18 @@ bool ChironGcmSession::on_datagram_received(
             reply_hdr.ack_num             = ack_num_;
             reply_hdr.window_state        = window_state_;
             reply_hdr.control_flags       = GCMControlFlags::SYN | GCMControlFlags::ACK;
-            reply_hdr.congestion_feedback = 0u;
+            reply_hdr.congestion_feedback = 0xADu; // +0xE542D5: mov byte ptr [rsp+61h], 0ADh
             std::memcpy(out_immediate_reply.data(), &reply_hdr, sizeof(NativeGCMUdpHeader));
             (void)sign_gcm_udp_packet(out_immediate_reply, hmac_key_);
+            std::fprintf(stderr,
+                         "[Chiron] RX SYN token=0x%07X rx_seq=%u -> SynReceived, reply SYN|ACK (%zuB seq=%u ack=%u next_out=%u)\n",
+                         session_token_28bit_,
+                         hdr.seq_num,
+                         out_immediate_reply.size(),
+                         reply_hdr.seq_num,
+                         reply_hdr.ack_num,
+                         next_out_seq_);
+            std::fflush(stderr);
             return true;
         }
         return false;
@@ -810,9 +901,36 @@ bool ChironGcmSession::on_datagram_received(
     if (state_ == GCMSessionState::SynReceived) {
         if ((hdr.control_flags & GCMControlFlags::ACK) != 0u) {
             state_ = GCMSessionState::Established;
+            bool queued = false;
             if (!map_bootstrap_queued_ && bootstrap_map_id_ != 0u) {
-                (void)queue_map_bootstrap(bootstrap_map_id_);
+                queued = queue_map_bootstrap(bootstrap_map_id_);
             }
+            std::fprintf(stderr,
+                         "[Chiron] RX ACK token=0x%07X rx_seq=%u rx_ack=%u -> Established (map=0x%016llX queued=%u next_out=%u ack_num=%u)\n",
+                         session_token_28bit_,
+                         hdr.seq_num,
+                         hdr.ack_num,
+                         static_cast<unsigned long long>(bootstrap_map_id_),
+                         queued ? 1u : 0u,
+                         next_out_seq_,
+                         ack_num_);
+            std::fflush(stderr);
+        }
+    }
+
+    if (state_ == GCMSessionState::Established && raw_datagram.size() > GCM_HEADER_SIZE) {
+        ++established_rx_count_;
+        if (established_rx_count_ <= 8u || raw_datagram.size() >= 128u || (established_rx_count_ % 250u) == 0u) {
+            std::fprintf(stderr,
+                         "[Chiron] RX Established payload token=0x%07X count=%llu type=%u flags=0x%02X seq=%u ack=%u len=%zu\n",
+                         session_token_28bit_,
+                         static_cast<unsigned long long>(established_rx_count_),
+                         static_cast<unsigned>(hdr.packet_type()),
+                         static_cast<unsigned>(hdr.control_flags),
+                         hdr.seq_num,
+                         hdr.ack_num,
+                         raw_datagram.size());
+            std::fflush(stderr);
         }
     }
 
@@ -862,6 +980,24 @@ std::vector<std::uint8_t> ChironGcmSession::finalize_simulation_packet(
         while (sent_seq_ticks_.size() > 256u) {
             sent_seq_ticks_.pop_front();
         }
+    }
+
+    if (seq <= 4u || token0 != 0u) {
+        std::fprintf(stderr,
+                     "[Chiron] TX sim dgram token=0x%07X seq=%u ack=%u frame=%u len=%zu token0=0x%llX raw=",
+                     session_token_28bit_,
+                     seq,
+                     hdr.ack_num,
+                     server_command_frame.value_or(0u),
+                     packet.size(),
+                     static_cast<unsigned long long>(token0));
+        const std::size_t hex_n = (packet.size() < 48u) ? packet.size() : 48u;
+        for (std::size_t i = 0; i < hex_n; ++i) {
+            std::fprintf(stderr, "%s%02X", (i == 0u ? "" : " "), packet[i]);
+        }
+        if (packet.size() > hex_n) std::fprintf(stderr, " ...");
+        std::fprintf(stderr, "\n");
+        std::fflush(stderr);
     }
 
     return packet;
@@ -1363,11 +1499,14 @@ ChironServer::~ChironServer() {
 ChironGcmSession& ChironServer::register_expected_session(
     std::uint32_t session_token_28bit,
     std::span<const std::uint8_t, codec::v24919::HMAC_SHA1_KEY_SIZE> hmac_key,
-    std::uint32_t local_peer_id) {
+    std::uint32_t local_peer_id,
+    std::uint64_t bootstrap_map_id) {
 
     const std::uint32_t key = session_token_28bit & 0x0FFFFFFFu;
+    const std::uint64_t resolved_map =
+        (bootstrap_map_id != 0u) ? bootstrap_map_id : config_.default_map_id;
     auto session = std::make_unique<ChironGcmSession>(
-        key, hmac_key, local_peer_id, config_.default_map_id);
+        key, hmac_key, local_peer_id, resolved_map);
     ChironGcmSession& ref = *session;
     sessions_[key] = std::move(session);
     return ref;
@@ -1464,8 +1603,17 @@ std::size_t ChironServer::poll_once() {
             reinterpret_cast<sockaddr*>(&from_addr),
             &from_len);
 #endif
-        if (r < static_cast<int>(codec::v24919::GCM_HEADER_SIZE)) {
+        if (r < 0) {
             break;
+        }
+        if (r < static_cast<int>(codec::v24919::GCM_HEADER_SIZE)) {
+            std::fprintf(stderr, "[Chiron] UDP short datagram (%dB) ignored:", r);
+            for (int bi = 0; bi < r && bi < 32; ++bi) {
+                std::fprintf(stderr, " %02X", rx_buf[static_cast<std::size_t>(bi)]);
+            }
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
+            continue;
         }
 
         codec::v24919::NativeGCMUdpHeader hdr{};
@@ -1474,20 +1622,59 @@ std::size_t ChironServer::poll_once() {
 
         ChironGcmSession* session = find_session(token);
         if (!session) {
+            std::fprintf(stderr,
+                         "[Chiron] UDP datagram (%dB) unknown session token=0x%07X type=%u flags=0x%02X seq=%u ack=%u\n",
+                         r,
+                         token,
+                         static_cast<unsigned>(hdr.packet_type()),
+                         static_cast<unsigned>(hdr.control_flags),
+                         hdr.seq_num,
+                         hdr.ack_num);
+            std::fflush(stderr);
             continue;
         }
 
         std::vector<std::uint8_t> immediate_reply;
-        if (session->on_datagram_received(
+        if (!session->on_datagram_received(
                 std::span<const std::uint8_t>(rx_buf.data(), static_cast<std::size_t>(r)),
                 immediate_reply)) {
+            std::fprintf(stderr,
+                         "[Chiron] UDP datagram (%dB) rejected for token=0x%07X state=%u type=%u flags=0x%02X seq=%u ack=%u raw=",
+                         r,
+                         token,
+                         static_cast<unsigned>(session->state()),
+                         static_cast<unsigned>(hdr.packet_type()),
+                         static_cast<unsigned>(hdr.control_flags),
+                         hdr.seq_num,
+                         hdr.ack_num);
+            const int hex_n = (r < 40) ? r : 40;
+            for (int i = 0; i < hex_n; ++i) {
+                std::fprintf(stderr, "%s%02X", (i == 0 ? "" : " "), rx_buf[static_cast<std::size_t>(i)]);
+            }
+            if (r > hex_n) std::fprintf(stderr, " ...");
+            std::fprintf(stderr, "\n");
+            std::fflush(stderr);
+            continue;
+        }
+        {
             ++processed;
 
+            const bool first_endpoint = !peer_endpoints_[token].has_endpoint;
             PeerEndpoint ep{};
             std::memcpy(ep.sockaddr_storage.data(), &from_addr, sizeof(from_addr));
             ep.sockaddr_len = static_cast<int>(sizeof(from_addr));
             ep.has_endpoint = true;
             peer_endpoints_[token] = ep;
+            if (first_endpoint) {
+                char addr_buf[INET_ADDRSTRLEN]{};
+                (void)::inet_ntop(AF_INET, &from_addr.sin_addr, addr_buf, sizeof(addr_buf));
+                std::fprintf(stderr,
+                             "[Chiron] Bound peer endpoint token=0x%07X -> %s:%u\n",
+                             token,
+                             addr_buf,
+                             static_cast<unsigned>(ntohs(from_addr.sin_port)));
+                std::fflush(stderr);
+            }
 
             // Match Flow: Auto-spawn player + Practice Range bots once MapReady + HeroSelect complete
             if (session->client_map_ready() &&
@@ -1551,22 +1738,41 @@ std::size_t ChironServer::poll_once() {
 
             if (!immediate_reply.empty()) {
 #if defined(_WIN32)
-                (void)::sendto(
+                const int reply_sent = ::sendto(
                     s,
                     reinterpret_cast<const char*>(immediate_reply.data()),
                     static_cast<int>(immediate_reply.size()),
                     0,
                     reinterpret_cast<const sockaddr*>(&from_addr),
                     from_len);
+                const int send_err = (reply_sent == SOCKET_ERROR) ? WSAGetLastError() : 0;
 #else
-                (void)::sendto(
+                const ssize_t reply_sent = ::sendto(
                     s,
                     immediate_reply.data(),
                     immediate_reply.size(),
                     0,
                     reinterpret_cast<const sockaddr*>(&from_addr),
                     from_len);
+                const int send_err = (reply_sent < 0) ? errno : 0;
 #endif
+                if (reply_sent != static_cast<decltype(reply_sent)>(immediate_reply.size())) {
+                    std::fprintf(stderr,
+                                 "[Chiron] TX immediate reply FAILED (%lld/%zuB err=%d)\n",
+                                 static_cast<long long>(reply_sent),
+                                 immediate_reply.size(),
+                                 send_err);
+                    std::fflush(stderr);
+                } else {
+                    char addr_buf[INET_ADDRSTRLEN]{};
+                    (void)::inet_ntop(AF_INET, &from_addr.sin_addr, addr_buf, sizeof(addr_buf));
+                    std::fprintf(stderr,
+                                 "[Chiron] TX immediate reply (%zuB) -> %s:%u\n",
+                                 immediate_reply.size(),
+                                 addr_buf,
+                                 static_cast<unsigned>(ntohs(from_addr.sin_port)));
+                    std::fflush(stderr);
+                }
             }
         }
     }
@@ -1635,6 +1841,7 @@ std::size_t ChironServer::step_tick() {
             0,
             reinterpret_cast<const sockaddr*>(ep_it->second.sockaddr_storage.data()),
             ep_it->second.sockaddr_len);
+        const int send_err = (sent == SOCKET_ERROR) ? WSAGetLastError() : 0;
 #else
         const ssize_t sent = ::sendto(
             s,
@@ -1643,9 +1850,18 @@ std::size_t ChironServer::step_tick() {
             0,
             reinterpret_cast<const sockaddr*>(ep_it->second.sockaddr_storage.data()),
             static_cast<socklen_t>(ep_it->second.sockaddr_len));
+        const int send_err = (sent < 0) ? errno : 0;
 #endif
-        if (sent == static_cast<int>(dgram.size())) {
+        if (sent == static_cast<decltype(sent)>(dgram.size())) {
             ++sent_datagrams;
+        } else {
+            std::fprintf(stderr,
+                         "[Chiron] TX step_tick FAILED token=0x%07X (%lld/%zuB err=%d)\n",
+                         token,
+                         static_cast<long long>(sent),
+                         dgram.size(),
+                         send_err);
+            std::fflush(stderr);
         }
     }
 

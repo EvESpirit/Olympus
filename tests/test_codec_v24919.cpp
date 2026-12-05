@@ -800,6 +800,7 @@ static void test_chiron_ecs_sparse_set_and_damage() {
 static void test_athena_to_chiron_live_udp_handoff_and_simulation() {
     chiron::ChironConfig chiron_cfg{};
     chiron_cfg.bind_address   = "127.0.0.1";
+    chiron_cfg.udp_port       = 0u;
     chiron_cfg.default_map_id = chiron::SimOpcodes::kDefaultPracticeRangeMapId;
     chiron::ChironServer chiron(chiron_cfg);
 
@@ -894,7 +895,7 @@ static void test_athena_to_chiron_live_udp_handoff_and_simulation() {
     verify(chiron_sess.state() == GCMSessionState::Established,
            "Chiron session transitions to Established (3) and queues ClientInInstance Map Bootstrap");
     verify(chiron_sess.subchannel0().pending_reliable_count() == 3u,
-           "Chiron queued 0x4F4C (LoadMap), 0x4F4D (SetFlags), and 0x4F50 (TickScale)");
+           "Chiron queued 0x4F4C (LoadMap), 0x4F4D (SetFlags), and 0x4F51 (TickScale)");
 
     // 6. Chiron steps Tick #1 and broadcasts SequencedSimulation (0x01) datagram over UDP!
     verify(chiron.step_tick() == 1u, "Chiron broadcast Tick #1 simulation datagram");
@@ -918,16 +919,24 @@ static void test_athena_to_chiron_live_udp_handoff_and_simulation() {
            "Bootstrap msg[0] is ClientInInstance_0x4F4C (LoadMap)");
     verify(decoded_sim1.subchannel0_messages[1].full_opcode() == chiron::SimOpcodes::kClientInInstance_SetFlags_0x4F4D,
            "Bootstrap msg[1] is ClientInInstance_0x4F4D");
-    verify(decoded_sim1.subchannel0_messages[2].full_opcode() == chiron::SimOpcodes::kClientInInstance_TickScale_0x4F50,
-           "Bootstrap msg[2] is ClientInInstance_0x4F50");
+    verify(decoded_sim1.subchannel0_messages[2].full_opcode() == chiron::SimOpcodes::kClientInInstance_TickScale_0x4F51,
+           "Bootstrap msg[2] is ClientInInstance_0x4F51");
+    {
+        JAMCompactReader r_4f51(decoded_sim1.subchannel0_messages[2].compact_payload);
+        JAMObject obj_4f51{};
+        const JAMMessageDesc* d_4f51 = find_jam_message_by_opcode(chiron::SimOpcodes::kClientInInstance_TickScale_0x4F51);
+        verify(d_4f51 != nullptr && deserialize_jam_schema(r_4f51, d_4f51->fields, obj_4f51),
+               "Deserialize 0x4F51 TickScale");
+        verify(obj_4f51.get_float(0x68u, 0.0) == 1.0, "Bootstrap 0x4F51 +0x68 Float32LE TickScale == 1.0");
+    }
 
-    // Verify 0x4F4C +0x68 Map Resource ID == 0x08000000000006E8ULL (+0xC65F00)
+    // Verify 0x4F4C +0x68 Map Resource ID == 0x0800000000000661ULL (Maps\Tutorial\Tutorial_Final, +0xC65F00)
     const JAMMessageDesc* desc_4f4c = find_jam_message_by_opcode(0x4F4Cu);
     JAMCompactReader r4f4c(decoded_sim1.subchannel0_messages[0].compact_payload);
     JAMObject obj_4f4c{};
     verify(deserialize_jam_schema(r4f4c, desc_4f4c->fields, obj_4f4c), "Deserialize 0x4F4C payload");
     verify(obj_4f4c.get_uint(0x68) == chiron::SimOpcodes::kDefaultPracticeRangeMapId,
-           "0x4F4C +0x68 Map Resource ID matches Practice Range (0x08000000000006E8)");
+           "0x4F4C +0x68 Map Resource ID matches Tutorial_Final (0x0800000000000661)");
 
     // Verify Phase 2 & Phase 3 replicated entity IDs (player + 2 bots)
     verify(decoded_sim1.replicated_entities.size() == 3u &&
@@ -964,6 +973,57 @@ static void test_athena_to_chiron_live_udp_handoff_and_simulation() {
     verify(chiron_sess.acked_client_cmd_frame() == 77u, "Chiron updated Sub-Channel 3 acked_client_cmd_frame == 77");
     verify(chiron_sess.subchannel0().in_flight_token_count() == 0u,
            "Chiron sliding-window ACK freed in-flight bootstrap token");
+
+    // 8. Client sends 0x5468 clock sync ping and Chiron replies with 0x4F50 (>= 4 timestamps)
+    const std::size_t rel_before_clock = chiron_sess.subchannel0().pending_reliable_count();
+    JAMObject clock_ping{};
+    clock_ping.set_uint(0x68u, 42u);
+    clock_ping.set_array(0x70u, {JAMScalarValue{1000ull}, JAMScalarValue{2000ull}});
+    verify(client_sub0_tx.queue_outbound_message(chiron::SimOpcodes::kClientOutInstance_ClockSync_0x5468, clock_ping, true),
+           "Client queues 0x5468 ClockSync");
+    const auto client_clock_pkt = chiron::ChironGcmSession::build_client_datagram(
+        session_token, secret_key, GCMPacketType::SequencedSimulation,
+        3u, decoded_sim1.header.seq_num + 1u, 0x03ULL, GCMControlFlags::ACK,
+        &client_sub0_tx, 78u);
+    ::sendto(client_udp, reinterpret_cast<const char*>(client_clock_pkt.data()),
+             static_cast<int>(client_clock_pkt.size()),
+             0, reinterpret_cast<const sockaddr*>(&chiron_addr), sizeof(chiron_addr));
+
+    for (int i = 0; i < 10 && chiron_sess.ack_num() < 4u; ++i) {
+        chiron.poll_once();
+    }
+    verify(chiron_sess.ack_num() == 4u &&
+               chiron_sess.subchannel0().pending_reliable_count() == rel_before_clock + 1u,
+           "Chiron received seq=3 (0x5468) and queued 0x4F50 ClockSync reply");
+    verify(chiron.step_tick() == 1u, "Chiron broadcast Tick #2 with 0x4F50 ClockSync reply");
+
+    const int sim2_len = ::recvfrom(
+        client_udp, reinterpret_cast<char*>(rx_buf.data()), static_cast<int>(rx_buf.size()),
+        0, reinterpret_cast<sockaddr*>(&from_addr), &from_len);
+    verify(sim2_len > static_cast<int>(GCM_HEADER_SIZE), "Client received Tick #2 simulation datagram");
+    chiron::DecodedSimulationDatagram decoded_sim2{};
+    verify(chiron::ChironGcmSession::decode_server_simulation_datagram(
+               std::span<const std::uint8_t>(rx_buf.data(), static_cast<std::size_t>(sim2_len)),
+               secret_key, client_sub0_rx, decoded_sim2),
+           "Client decoded Tick #2 simulation datagram");
+    const codec::v24919::JAMUdpQueuedMessage* msg_4f50 = nullptr;
+    for (const auto& qm : decoded_sim2.subchannel0_messages) {
+        if (qm.full_opcode() == chiron::SimOpcodes::kClientInInstance_ClockSync_0x4F50) {
+            msg_4f50 = &qm;
+            break;
+        }
+    }
+    verify(msg_4f50 != nullptr, "Tick #2 delivered ClientInInstance_0x4F50 ClockSync reply");
+    {
+        JAMCompactReader r_4f50(msg_4f50->compact_payload);
+        JAMObject obj_4f50{};
+        const JAMMessageDesc* d_4f50 = find_jam_message_by_opcode(chiron::SimOpcodes::kClientInInstance_ClockSync_0x4F50);
+        verify(d_4f50 != nullptr && deserialize_jam_schema(r_4f50, d_4f50->fields, obj_4f50),
+               "Deserialize 0x4F50 ClockSync");
+        const auto* ts_arr = obj_4f50.get_array(0x70u);
+        verify(obj_4f50.get_uint(0x68u, 0u) == 42u && ts_arr != nullptr && ts_arr->size() >= 4u,
+               "0x4F50 ClockSync echoed token 42 and returned >= 4 timestamps");
+    }
 
 #if defined(_WIN32)
     closesocket(client_udp);

@@ -32,11 +32,15 @@ namespace SimOpcodes {
     constexpr std::uint32_t kClientInInstance_SetFlags_0x4F4D    = 0x4F4Du; // +0xC71219: +0x80 = GameEntityAdmin+0x220
     constexpr std::uint32_t kClientInInstance_SetState_0x4F4E    = 0x4F4Eu;
     constexpr std::uint32_t kClientInInstance_Config_0x4F4F      = 0x4F4Fu;
-    constexpr std::uint32_t kClientInInstance_TickScale_0x4F50   = 0x4F50u; // +0xC71273: +0x68 = float interp scale
+    constexpr std::uint32_t kClientInInstance_ClockSync_0x4F50   = 0x4F50u; // +0xC65FD0: +0x68 u32 token, +0x70 u64[] timestamps
+    constexpr std::uint32_t kClientInInstance_TickScale_0x4F51   = 0x4F51u; // +0xC71273: +0x68 Float32LE TickScale -> [0x1417B7FE4]
     constexpr std::uint32_t kClientInInstance_Disconnect_0x4F53  = 0x4F53u;
 
     // Pool 1: ClientOutInstance (0xF0877B67, Opcodes 0x5460..0x546F)
     constexpr std::uint32_t kClientOutInstance_MapReady_0x5460   = 0x5460u;
+    constexpr std::uint32_t kClientOutInstance_0x5461            = 0x5461u; // +0x68 vec3, +0x74 vec4, +0x84 bool
+    constexpr std::uint32_t kClientOutInstance_0x5462            = 0x5462u; // empty ready/ack message
+    constexpr std::uint32_t kClientOutInstance_ClockSync_0x5468  = 0x5468u; // +0x1050A38: +0x68 u32 token, +0x70 u64[] timestamps
     constexpr std::uint32_t kClientOutInstance_HeroSelect_0x546A = 0x546Au; // +0x70 = hero_stu_id
 
     // Pool 2: ClientInCombat (0x469A6C4D, Opcodes 0x61A8..0x61BB)
@@ -49,8 +53,10 @@ namespace SimOpcodes {
     // Pool 6: ClientOutPvP (0x494A1C53, Opcodes 0x571C..0x5724)
     constexpr std::uint32_t kClientOutPvP_SelectHero_0x571C      = 0x571Cu;
 
-    // Default Practice Range Map & Hero STU GUIDs
-    constexpr std::uint64_t kDefaultPracticeRangeMapId           = 0x08000000000006E8ULL;
+    // Default Map & Hero STU GUIDs (verified against live 0.8.0.24919 STUMapHeader corpus)
+    constexpr std::uint64_t kDefaultTutorialMapId                = 0x0800000000000661ULL; // Maps\Tutorial\Tutorial_Final
+    constexpr std::uint64_t kDefaultHanamuraMapId                = 0x0800000000000165ULL; // Maps\Assault\Hanamura
+    constexpr std::uint64_t kDefaultPracticeRangeMapId           = kDefaultTutorialMapId;
     constexpr std::uint64_t kDefaultHeroTracerId                 = 0x02E0000000000003ULL;
     constexpr std::uint64_t kDefaultTrainingBotHeroId            = 0x02E000000000016BULL;
 
@@ -412,6 +418,12 @@ public:
         return client_last_acked_tick_;
     }
     [[nodiscard]] bool client_map_ready() const noexcept { return client_map_ready_; }
+    [[nodiscard]] std::uint64_t bootstrap_map_id() const noexcept { return bootstrap_map_id_; }
+    void set_bootstrap_map_id(std::uint64_t map_id) noexcept {
+        if (map_id != 0u) {
+            bootstrap_map_id_ = map_id;
+        }
+    }
     [[nodiscard]] std::uint64_t selected_hero_id() const noexcept { return selected_hero_id_; }
     [[nodiscard]] EntityId player_entity_id() const noexcept { return player_entity_id_; }
     void set_player_entity_id(EntityId id) noexcept { player_entity_id_ = id; }
@@ -461,6 +473,7 @@ private:
     std::uint64_t selected_hero_id_{0};
     EntityId      player_entity_id_{0};
     bool          match_actors_spawned_{false};
+    std::uint64_t established_rx_count_{0};
 
     std::optional<codec::v24919::SimUserCmd> latest_user_cmd_{};
     std::vector<codec::v24919::SimUserCmd>   pending_user_cmds_;
@@ -477,7 +490,7 @@ struct ChironConfig {
     std::string   bind_address{"127.0.0.1"};
     std::uint16_t udp_port{26503};
     double        tick_rate_hz{62.5}; // Native 62.5 Hz (16.0 ms fixed dt), scalable to 125/250 Hz
-    std::uint64_t default_map_id{SimOpcodes::kDefaultPracticeRangeMapId};
+    std::uint64_t default_map_id{SimOpcodes::kDefaultHanamuraMapId};
     bool          auto_spawn_on_hero_select{true};
     std::uint8_t  practice_range_bot_count{2};
 
@@ -498,7 +511,8 @@ public:
     ChironGcmSession& register_expected_session(
         std::uint32_t session_token_28bit,
         std::span<const std::uint8_t, codec::v24919::HMAC_SHA1_KEY_SIZE> hmac_key,
-        std::uint32_t local_peer_id = 1u);
+        std::uint32_t local_peer_id = 1u,
+        std::uint64_t bootstrap_map_id = 0u);
 
     [[nodiscard]] ChironGcmSession* find_session(std::uint32_t session_token_28bit) noexcept;
 
